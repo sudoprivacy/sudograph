@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import re
 import sqlite3
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import yaml
 
-from . import app, business
+from . import app, business, html_export
 from .business_contract import document_schema
 from .context import Reader, registered_pointers
 from .model_contract import SOURCE_REQUEST, Refused, compile_model, parse_document
@@ -328,6 +329,62 @@ class Workspace:
             return {**dict(row), "source_registration": (
                 json.loads(row["source_registration"]) if row["source_registration"] else None
             )}
+
+    def checked_products(self, *, revision, context_digest):
+        """Replay an exact commit against its registered baseline before publication."""
+        if not all(isinstance(value, str) and value for value in (revision, context_digest)):
+            raise Refused(
+                "PUBLICATION_PIN", "An explicit revision and context digest are required",
+                "Use the original review pointer",
+            )
+        with self._db() as db:
+            db.execute("BEGIN")
+            row = self._row(db, revision)
+            settings = json.loads(
+                db.execute("SELECT payload FROM settings WHERE id=1").fetchone()[0]
+            )
+            parent = row["parent"]
+            previous = json.loads(self._row(db, parent)["registry"]) if parent else None
+
+        model, registry = compile_model(
+            row["content"], settings["baseline"], previous, namespace=settings["namespace"]
+        )
+        actual, products = self._compile(row["content"], model, registry, settings, parent=parent)
+        if (
+            actual != revision
+            or _json(registry) != row["registry"]
+            or _json(products["model"]) != row["model"]
+            or _json(products["context"]) != row["context"]
+            or products["html"] != row["html"]
+        ):
+            raise Refused(
+                "PUBLICATION_DRIFT", "Stored publication differs from the checked revision",
+                "Restore the original source, compiler and products before publishing", 409,
+            )
+        if products["context"]["context_digest"] != context_digest:
+            raise Refused(
+                "CONTEXT_STALE", "Context digest does not match this revision",
+                "Use the original review pointer", 409,
+            )
+        return {**products, "language": settings["language"]}
+
+    def verify_export(self, path, *, revision, context_digest):
+        """Check native or packed HTML without trusting the artifact to select the model."""
+        products = self.checked_products(revision=revision, context_digest=context_digest)
+        raw = Path(path).read_bytes()
+        saved = raw.decode("utf8").replace("\r\n", "\n")
+        expected = products["html"]
+        if html_export.MARKER in saved:
+            expected = html_export.pack(expected, language=products["language"])
+        if saved != expected:
+            raise Refused(
+                "PUBLICATION_MISMATCH", "HTML differs from the registered publication",
+                "Regenerate from the original workspace revision", 409,
+            )
+        return {
+            "revision": revision, "context_digest": context_digest,
+            "html_sha256": hashlib.sha256(raw).hexdigest(),
+        }
 
     def review(self, transport, *, revision=None):
         """Host-owned presentation of an immutable committed model revision."""
