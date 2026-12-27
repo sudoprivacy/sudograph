@@ -338,3 +338,33 @@ vm.runInThisContext(fs.readFileSync('./app/schema.js','utf8'));
     result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True,
                             text=True, check=True, timeout=10)
     assert result.stdout.strip() == "passed"
+
+
+def test_http_publisher_receives_only_a_registered_definition_pair(registered):
+    gateway, store, policy, _, _ = registered
+    contract = store.contract()
+    model = contract["write"]["document_schema"]["examples"][0]
+    store.apply({"base_revision": contract["revision"], "operation_id": "sample",
+                 "model": yaml.safe_dump(model)}, actor="editor")
+    view = next(iter(store.read(product="model")["business"]["views"]))
+    scoped = ReviewGateway({"support": store}, gateway.authority, publications={
+        "selection": {"workspace": "support", **store.head(), "view": "business:" + view},
+    })
+    with running(scoped) as base:
+        body = {"view": "selection", "operation": "publication"}
+        with http(base, body=body) as reply:
+            assert reply.status == 403
+        payload = json.loads(policy.read_text())
+        payload["credentials"][0]["grants"] = {"selection": ["export"]}
+        policy.write_text(json.dumps(payload))
+        with http(base, body=body) as reply:
+            assert reply.status == 200 and reply.headers["Cache-Control"] == "no-store"
+            result = json.load(reply)["result"]
+            assert set(result) == {"html", "sheet", "receipt"}
+            assert result["receipt"]["view"] == "business:" + view
+        with http(base, body={**body, "params": {"workspace": "support"}}) as reply:
+            assert reply.status == 400
+        with http(base, body={"view": "support", "operation": "export"}) as reply:
+            assert reply.status == 403
+        with http(base, "/review/selection") as reply:
+            assert reply.status == 403

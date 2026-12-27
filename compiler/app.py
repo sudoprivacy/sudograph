@@ -250,13 +250,20 @@ def render(b: dict[str, Any], template_path: str = TEMPLATE, *, language: str = 
     return html_export.pack(native, language=language) if packed else native
 
 
-def check_export(path: str | Path, model: dict[str, Any], *, language: str) -> None:
+def check_export(
+    path: str | Path, model: dict[str, Any], *, language: str, reader_only: bool = False,
+) -> None:
     """Compare the entire deliverable with the shared renderer, not just its data.
 
     Reuse the checked snapshot instead of rescanning: a new extraction timestamp
     is not evidence of a hand edit. Text-mode newline conversion is the only
     permitted difference between platforms. Packed wrappers are checked too.
     """
+    if model.get("projection", {}).get("model_revision") and reader_only is not True:
+        raise ValueError(
+            "workspace publication requires Workspace.verify_export with the original revision "
+            "and context digest. Use reader_only=True for renderer inspection only"
+        )
     saved = Path(path).read_text(encoding="utf8")
     expected = render(model, language=language, packed=html_export.MARKER in saved)
     if saved != expected.replace("\r\n", "\n"):

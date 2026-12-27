@@ -1,32 +1,65 @@
-"""Verify a deliverable's reader before handoff, in any customer repository."""
+"""Verify a reader or compare a delivery to an independent registered revision."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
 from . import app, html_export
+from .publication import Publication
+from .workspace import Workspace
+
+
+def _verify(args):
+    if args.workspace:
+        store = Workspace(args.workspace)
+        if not args.revision or not args.context_digest:
+            raise ValueError("supply the original --revision and --context-digest")
+        if args.view is not None or args.sheet is not None:
+            if not args.view or not args.sheet:
+                raise ValueError("a definition register requires both --view and --sheet")
+            target = Publication(args.workspace, args.revision, args.context_digest, args.view)
+            return target.verify(
+                store, html=Path(args.artifact).read_bytes(), sheet=Path(args.sheet).read_bytes(),
+            )
+        return store.verify_export(
+            args.artifact, revision=args.revision, context_digest=args.context_digest,
+        )
+
+    if any(v is not None for v in (args.revision, args.context_digest, args.view, args.sheet)):
+        raise ValueError("publication parameters require --workspace")
+    saved = html_export.model(args.artifact)
+    checked = json.loads(Path(args.model).read_text(encoding="utf8")) if args.model else saved
+    app.check_export(
+        args.artifact, checked, language=saved["ui"]["language"], reader_only=args.reader_only,
+    )
+    return {"reader": "verified", "checked_model_supplied": bool(args.model)}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("artifact", help="native or packed graph HTML, at any path")
-    parser.add_argument(
-        "--model", help="operator-supplied checked model JSON; otherwise verify the embedded reader"
-    )
+    parser.add_argument("artifact", help="native or packed graph HTML, or a definition register")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--model", help="compare the reader with supplied model JSON")
+    mode.add_argument("--reader-only", action="store_true", help="inspect the renderer only")
+    mode.add_argument("--workspace", help="trusted operator path to the original model store")
+    parser.add_argument("--revision")
+    parser.add_argument("--context-digest")
+    parser.add_argument("--view", help="business:<compiled view key>")
+    parser.add_argument("--sheet", help="paired Excel XML spreadsheet")
     args = parser.parse_args(argv)
     try:
-        saved = html_export.model(args.artifact)
-        checked = json.loads(Path(args.model).read_text(encoding="utf8")) if args.model else saved
-        app.check_export(args.artifact, checked, language=saved["ui"]["language"])
+        result = _verify(args)
         print(json.dumps({
-            "artifact": str(Path(args.artifact).resolve()), "reader": "verified",
-            "checked_model_supplied": bool(args.model), "source_authority_verified": False,
+            "artifact": str(Path(args.artifact).resolve()), **result,
+            "workspace_revision_verified": bool(args.workspace),
+            "source_authority_verified": False,
         }))
         return 0
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
         print(f"Export refused: {exc}", file=sys.stderr)
         return 2
 

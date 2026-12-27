@@ -132,7 +132,7 @@ def main():
         gateway = ReviewGateway({
             name: Workspace((path.parent / store).resolve())
             for name, store in config["workspaces"].items()
-        }, authority)
+        }, authority, publications=config.get("publications"))
     else:
         views = {
             name: View(str((path.parent / v["spec"]).resolve()), v.get("basis"), v.get("at"),
