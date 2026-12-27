@@ -9,6 +9,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from html.parser import HTMLParser
 
 import pytest
@@ -198,3 +199,14 @@ def test_projection_cli_generates_from_relative_source_into_other_directory(sour
 
 def test_sqlite_dsn_preserves_absolute_posix_root():
     assert bind._path_of("sqlite:////tmp/source.db", ".") == os.path.normpath("/tmp/source.db")
+
+
+def test_absolute_sqlite_dsn_uses_native_path_and_ignores_spec_directory(source):
+    db, _ = source
+    dsn = "sqlite:///" + db.as_posix()
+    base = str(db.parent / "unrelated")
+    assert bind._path_of(dsn, base) == str(db)
+    with closing(bind.connect(dsn, base)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM Items").fetchone()[0] == 3
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM Items")

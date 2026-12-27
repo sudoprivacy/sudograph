@@ -84,7 +84,11 @@ def _path_of(dsn: str, base: str) -> str:
     # Remove the scheme's three slashes only: the fourth is the root of an
     # absolute POSIX path. Stripping all slashes silently rebases /tmp to ./tmp.
     raw = dsn[len("sqlite:///"):]
-    return raw if os.path.isabs(raw) else os.path.normpath(os.path.join(base, raw))
+    if os.path.isabs(raw):
+        # DSNs use forward slashes. Keep the root and any symlink/.. traversal
+        # intact while spelling the path as the local filesystem expects.
+        return raw.replace("/", os.sep)
+    return os.path.normpath(os.path.join(base, raw))
 
 
 _observation = ContextVar("sudograph_source_observation", default=None)
