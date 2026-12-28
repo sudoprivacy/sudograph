@@ -77,6 +77,18 @@ def _lower(node, *, in_select=False):
         return expr.Not(inner)
     if isinstance(node, exp.Neg):
         return expr.Neg(_lower(node.this, in_select=in_select))
+    if isinstance(node, exp.Floor):
+        if any(value for key, value in node.args.items() if key != 'this'):
+            raise expr.ExprError("FLOOR takes one scalar argument")
+        return expr.Floor(_lower(node.this, in_select=in_select))
+    if isinstance(node, exp.Case):
+        if node.this is not None or not node.args.get('ifs'):
+            raise expr.ExprError("Use CASE WHEN <condition> THEN <value> ELSE <value> END")
+        return expr.Case(tuple((_lower(branch.this, in_select=in_select),
+                                _lower(branch.args['true'], in_select=in_select))
+                               for branch in node.args['ifs']),
+                         _lower(node.args['default'], in_select=in_select)
+                         if node.args.get('default') is not None else expr.Lit(None))
     if isinstance(node, exp.Is) and isinstance(node.expression, exp.Null):
         return expr.IsNull(_lower(node.this, in_select=in_select), False)
     if type(node) in _BINARY:

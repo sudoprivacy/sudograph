@@ -5,6 +5,7 @@ identity reservations, version checks or source authorization.
 """
 
 from . import business
+from .calculation import schema as calculation_schema
 
 
 def object_schema(properties, required):
@@ -21,12 +22,18 @@ def document_schema(namespace, baseline):
     refs = {"type": "array", "items": text, "uniqueItems": True}
     citation = object_schema(
         {
-            "kind": {"enum": ["document", "source_sql"]},
+            "kind": {"enum": ["document", "source_sql", "source_record"]},
             "ref": text,
             "quote": text,
+            "offset": {"type": "integer", "minimum": 0},
         },
         {"kind", "ref", "quote"},
     )
+    citation.update({
+        "if": {"properties": {"kind": {"const": "source_record"}}},
+        "then": {"required": ["offset"]},
+        "else": {"not": {"required": ["offset"]}},
+    })
     fields = {
         "concept": {**text, "description": "Stable concept key; reuse it on later edits."},
         "role": {"enum": sorted(business.ROLES)},
@@ -48,6 +55,8 @@ def document_schema(namespace, baseline):
         ),
         "verification": text,
         "evidence": {"type": "array", "items": citation},
+        "calculation_refs": {"type": "array", "minItems": 1, "uniqueItems": True,
+            "items": object_schema({"job": text, "node": text}, {"job", "node"})},
         "applies_to": {
             **refs,
             "description": (
@@ -105,7 +114,8 @@ def document_schema(namespace, baseline):
         {"properties": {"role": {"const": "business"}}, "required": ["grain", "scope"]},
         {"not": {"anyOf": [{"required": ["grain"]}, {"required": ["scope"]}]}},
     )
-    when({"not": match(role="business")}, {"properties": {"targets": {"minItems": 1}}})
+    when({"not": match(role="business")}, {"properties": {"targets": {"minItems": 1}},
+        "not": {"required": ["calculation_refs"]}})
     when(
         match(origin="provided"),
         {
@@ -178,6 +188,7 @@ def document_schema(namespace, baseline):
                 {"uri", "text", "sha256"},
             ),
         },
+        "default_view": {**text, "description": "Optional initial business view key."},
         "views": {
             "type": "object",
             "additionalProperties": object_schema(
@@ -189,6 +200,7 @@ def document_schema(namespace, baseline):
             ),
         },
         "translations": {"type": "object"},
+        "calculations": calculation_schema(),
     }
     assert set(properties) == business.OVERLAY_REQUIRED | business.OVERLAY_OPTIONAL
     return {

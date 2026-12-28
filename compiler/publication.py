@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from html import escape
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
-from . import business
+from . import business, calculation_lineage
 from .model_contract import Refused
 
 FORMAT = "sudograph-definition-register/v1"
@@ -47,7 +48,68 @@ def _rows(overlay, view):
         )
 
 
-def _html(receipt, rows):
+def _calculation_rows(lineage):
+    yield ("Definition ID", "Calculation IDs")
+    for key, targets in lineage["roots"].items():
+        yield (key, ", ".join(targets))
+    yield ()
+    yield (
+        "Calculation ID",
+        "Job",
+        "Node",
+        "Label",
+        "Result",
+        "State",
+        "Completeness",
+        "Provisional",
+        "Inputs",
+    )
+    for node in lineage["nodes"]:
+        yield (
+            node["id"],
+            node["job"],
+            node["node"],
+            node["label"],
+            json.dumps(node["value"]),
+            node["status"],
+            node["completeness"],
+            str(node["provisional"]),
+            ", ".join(node["inputs"]),
+        )
+    for boundary in lineage["boundaries"]:
+        yield (boundary["id"], "", "", boundary["kind"], "", boundary["status"], "", "", "")
+
+
+def _calculation_cards(lineage):
+    labels = {node["id"]: node["label"] for node in lineage["nodes"]}
+    labels.update({item["id"]: "restricted " + item["kind"] for item in lineage["boundaries"]})
+
+    def links(keys):
+        return ", ".join(f'<a href="#{key}">{escape(labels[key])}</a>' for key in keys)
+
+    cards = [
+        "<h2>Calculation dependencies</h2>",
+        "<p>Selected results only. Restricted inputs end at opaque references. "
+        "Calculation does not establish review or approval.</p>",
+    ]
+    for node in lineage["nodes"]:
+        cards.append(
+            f'<article id="{node["id"]}"><h3>{escape(node["label"])}</h3>'
+            f"<code>{escape(node['job'])} / {escape(node['node'])}</code>"
+            f"<p>{escape(json.dumps(node['value']))} ({node['status']})</p>"
+            f"<p>{escape(node['completeness'])}"
+            f"{' · provisional' if node['provisional'] else ''}</p>"
+            f"<p>{links(node['inputs'])}</p></article>"
+        )
+    for item in lineage["boundaries"]:
+        cards.append(
+            f'<article id="{item["id"]}">{labels[item["id"]]} <code>{item["id"]}</code></article>'
+        )
+    return {k: links(v) for k, v in lineage["roots"].items()}, "".join(cards)
+
+
+def _html(receipt, rows, lineage=None):
+    roots, calculations = _calculation_cards(lineage) if lineage else ({}, "")
     labels = {row[-1]: row[0] for row in rows[1:]}
     cards = []
     for row in rows[1:]:
@@ -62,6 +124,8 @@ def _html(receipt, rows):
         )
         if refs:
             details += f'<dt>Applies to</dt><dd>{", ".join(refs)}</dd>'
+        if identity in roots:
+            details += f'<dt>Calculations</dt><dd>{roots[identity]}</dd>'
         cards.append(
             f'<article id="{escape(identity)}"><h2>{escape(row[0])}</h2>'
             f'<p>{escape(row[1])}</p><dl>{details}</dl>'
@@ -81,7 +145,7 @@ def _html(receipt, rows):
         'dd{margin:0}h2,p,dd{white-space:pre-wrap}code{font-size:.85rem}</style>'
         '<h1>Business definition register</h1>'
         '<p>Selected definitions only. Source records and supporting material are withheld.</p>'
-        + "".join(cards) + f'<h2>Publication</h2><dl>{provenance}</dl></html>'
+        + "".join(cards) + calculations + f'<h2>Publication</h2><dl>{provenance}</dl></html>'
     )
 
 
@@ -112,8 +176,11 @@ class Publication:
     revision: str
     context_digest: str
     view: str
+    calculation_nodes: tuple = ()
 
     def __post_init__(self):
+        approved = calculation_lineage.scope(self.calculation_nodes)
+        object.__setattr__(self, "calculation_nodes", approved)
         if not all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
                    for value in (self.revision, self.context_digest)):
             raise ValueError("publication requires a revision and context digest")
@@ -144,11 +211,19 @@ class Publication:
         if not model.get("business"):
             raise Refused("VIEW_UNKNOWN", "No business views", "Select a business revision", 409)
         rows = list(_rows(model["business"], self.view))
+        lineage = calculation_lineage.project(model, self.view, self.calculation_nodes)
         receipt = {
             "format": FORMAT, "revision": self.revision, "context_digest": self.context_digest,
             "view": self.view, "selection_digest": business.digest(rows),
         }
+        if lineage:
+            receipt.update(format="sudograph-definition-register/v2",
+                           selection_digest=business.digest({"definitions":rows,"lineage":lineage}))
         data = [("Publication", "Value"), *receipt.items(), (), *rows]
-        html, sheet = _html(receipt, rows), _sheet(data)
+        if lineage:
+            data.extend([(), *_calculation_rows(lineage)])
+        html, sheet = _html(receipt, rows, lineage), _sheet(data)
+        if lineage:
+            receipt["lineage"] = lineage
         return {"receipt": {**receipt, "html_sha256": _sha(html), "sheet_sha256": _sha(sheet)},
                 "html": html, "sheet": sheet}

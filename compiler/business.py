@@ -1,7 +1,7 @@
 """Checked source-review questions and business definitions over a pinned snapshot.
 
-This first overlay records meanings and questions, not executable metrics. The
-source reader remains the evidence; an origin is never business approval.
+Overlays record meanings/questions and optional checked snapshot calculations.
+The source reader remains the evidence; an origin is never business approval.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from . import blind, review_views, source_schema
+from . import change as change_mod
 from .spec import read_document
 
 FORMAT = "sudograph-business-overlay/v5"
@@ -24,11 +25,12 @@ BOUND_FORMAT = "sudograph-business-overlay/v4"
 REGISTRY = "sudograph-business-registry/v2"
 OLD_REGISTRY = "sudograph-business-registry/v1"
 OVERLAY_REQUIRED = {"format", "namespace", "baseline", "definitions"}
-OVERLAY_OPTIONAL = {"documents", "views", "translations"}
+OVERLAY_OPTIONAL = {"documents", "views", "translations", "calculations", "default_view"}
 DEFINITION_REQUIRED = {
     "concept", "category", "label", "statement", "origin", "contributor", "targets", "version",
 }
-DEFINITION_OPTIONAL = {"evidence", "applies_to", "grain", "scope", "purpose", "verification"}
+DEFINITION_OPTIONAL = {"evidence", "applies_to", "grain", "scope", "purpose", "verification",
+                       "calculation_refs"}
 ROLES = {"business", "source_review", "source_evidence", "implementation_note"}
 CATEGORIES = {"meaning", "metric", "rule", "issue"}
 ORIGINS = ("provided", "inferred")
@@ -60,6 +62,25 @@ def source_nodes(model):
         for obj in src["objects"]
         for n in [obj, *obj["fields"]]
     }
+
+
+def _source_record_text(model, field, offset, pages, where):
+    if field.get("kind") != "schema_field" or type(offset) is not int or offset < 0:
+        raise ValueError(
+            f"{where}.evidence: source_record needs a source field and a nonnegative offset"
+        )
+    object_id = field["parent"]
+    page_key = (object_id, offset // 100 * 100)
+    if page_key not in pages:
+        from .context import Reader  # noqa: PLC0415
+
+        pages[page_key] = Reader({"source_schema": model, "projection": {
+            "mode": "source_projection"}}).page(object_id, offset=page_key[1], limit=100)
+    page = pages[page_key]
+    index = offset - page["offset"]
+    if index >= len(page["rows"]):
+        raise ValueError(f"{where}.evidence: source_record offset is outside the pinned snapshot")
+    return page["rows"][index][page["columns"].index(field["column"])]
 
 
 def identity_key(namespace, concept):
@@ -100,7 +121,7 @@ def reservations(previous):
     return result
 
 
-def compile_document(doc, model, *, previous=None, _history=False):
+def _compile_document(doc, model, *, previous=None, _history=False):
     mapping(
         doc,
         OVERLAY_REQUIRED | OVERLAY_OPTIONAL,
@@ -129,6 +150,10 @@ def compile_document(doc, model, *, previous=None, _history=False):
     if independent and previous and previous.get("format") == OLD_REGISTRY:
         raise ValueError("upgrade the registry using its existing v4 model before changing to v5")
     definitions, keys, seen, identities = {}, {}, set(), {}
+    jobs = doc.get("calculations", {})
+    if not isinstance(jobs, dict):
+        raise ValueError("calculations: use a mapping of named jobs")
+    evidence_pages = {}
     if not isinstance(doc["definitions"], dict) or not doc["definitions"]:
         raise ValueError("definitions: declare at least one canonical definition")
     for key, item in doc["definitions"].items():
@@ -189,6 +214,29 @@ def compile_document(doc, model, *, previous=None, _history=False):
             )
         if role != "business" and item["category"] == "metric":
             raise ValueError(f"{where}: a metric must have a business purpose")
+        if "calculation_refs" in item:
+            references = item["calculation_refs"]
+            if role != "business" or not isinstance(references, list) or not references:
+                raise ValueError(
+                    f"{where}.calculation_refs: use a nonempty list on a business definition"
+                )
+            seen_refs = set()
+            for ref in references:
+                mapping(ref, {"job", "node"}, {"job", "node"}, f"{where}.calculation_refs")
+                job = text(ref["job"], f"{where}.calculation_refs.job")
+                node = text(ref["node"], f"{where}.calculation_refs.node")
+                declared = jobs.get(job)
+                spec = declared.get("spec") if isinstance(declared, dict) else None
+                if not isinstance(spec, dict) or not any(
+                    isinstance(group, dict) and node in group
+                    for group in (spec.get("nodes"), declared.get("imports"))
+                ):
+                    raise ValueError(
+                        f"{where}.calculation_refs: unknown calculation node {job!r}/{node!r}"
+                    )
+                if (job, node) in seen_refs:
+                    raise ValueError(f"{where}.calculation_refs: duplicate calculation node")
+                seen_refs.add((job, node))
         if type(item["version"]) is not int or item["version"] < 1:
             raise ValueError(
                 f"{where}.version: use a positive integer and increment it when edited"
@@ -246,23 +294,29 @@ def compile_document(doc, model, *, previous=None, _history=False):
         ):
             raise ValueError(f"{where}: business-user input requires a supplied document quote")
         for citation in evidence:
+            is_record = isinstance(citation, dict) and citation.get("kind") == "source_record"
+            fields = {"kind", "ref", "quote"} | ({"offset"} if is_record else set())
             mapping(
-                citation, {"kind", "ref", "quote"}, {"kind", "ref", "quote"}, f"{where}.evidence"
+                citation, fields, fields, f"{where}.evidence"
             )
             excerpt = text(citation["quote"], f"{where}.evidence.quote")
+            ref = text(citation["ref"], f"{where}.evidence.ref")
             if citation["kind"] == "source_sql":
-                obj = nodes.get(citation["ref"], {})
+                obj = nodes.get(ref, {})
                 original = obj.get("definition")
             elif citation["kind"] == "document":
-                original = documents.get(citation["ref"], {}).get("text")
+                original = documents.get(ref, {}).get("text")
+            elif is_record:
+                original = _source_record_text(model, nodes.get(ref, {}), citation["offset"],
+                                               evidence_pages, where)
             else:
-                raise ValueError(f"{where}.evidence: use source_sql or document")
-            if not original or excerpt not in original:
+                raise ValueError(f"{where}.evidence: use source_sql, source_record or document")
+            if not isinstance(original, str) or excerpt not in original:
                 raise ValueError(
                     f"{where}.evidence: quote is absent from its cited source; "
                     f"inspect {citation['kind']} reference {citation['ref']!r}. "
                     "Source field references belong in targets; an evidence quote "
-                    "must occur verbatim in the referenced SQL or supplied document"
+                    "must occur verbatim in the referenced source text"
                 )
         definitions[identity] = {
             "id": identity,
@@ -444,6 +498,9 @@ def compile_document(doc, model, *, previous=None, _history=False):
             "definitions: unreferenced definitions; use a business view or attach "
             "supporting evidence to a visible business subject"
         )
+    default_view = doc.get("default_view")
+    if "default_view" in doc and text(default_view, "default_view") not in views:
+        raise ValueError("default_view: select a checked business view")
     translations = doc.get("translations", {})
     if not isinstance(translations, dict) or set(translations) - {"en", "zh"}:
         raise ValueError("translations: use the supported en/zh catalogues")
@@ -475,6 +532,7 @@ def compile_document(doc, model, *, previous=None, _history=False):
             "algorithm": review_views.ALGORITHM,
             "mode": "derived" if automatic else "custom",
             "default": (
+                "business:" + default_view if default_view else
                 "business:" + next(k for k, v in views.items()
                                    if v.get("selection_kind") == "subject")
                 if automatic and views else "schema:review" if review_ids else "schema"
@@ -498,27 +556,60 @@ def compile_document(doc, model, *, previous=None, _history=False):
     }
 
 
-def build(doc, baseline, *, previous=None):
+def compile_document(doc, model, *, previous=None, _history=False, change=None):
+    """Preserve untraced definition-only overlays. Never downgrade a traced model."""
+    compiled = _compile_document(doc, model, previous=previous, _history=_history)
+    if change is None and "calculations" not in doc and not (previous or {}).get("compilations"):
+        return compiled
+    record = change_mod.resolve(doc, change, previous)
+    return {**compiled, "compilation": change_mod.proof(doc, record)}
+
+
+def build(doc, baseline, *, previous=None, change=None):
     if (
         baseline.get("projection", {}).get("mode") != "source_projection"
         or not baseline["projection"].get("source_read_only")
         or baseline.get("business")
     ):
         raise ValueError("business overlay requires a separate read-only phase-one baseline")
-    business = compile_document(doc, baseline["source_schema"], previous=previous)
+    business = compile_document(doc, baseline["source_schema"], previous=previous, change=change)
     translations = {lang: dict(terms) for lang, terms in baseline.get("translations", {}).items()}
     for language, terms in doc.get("translations", {}).items():
         existing = translations.setdefault(language, {})
         if any(k in existing and existing[k] != v for k, v in terms.items()):
             raise ValueError("overlay translations must not change existing source labels")
         existing.update(terms)
-    return {
+    result = {
         **baseline,
         "projection": {**baseline["projection"], "mode": "business"},
         "translations": translations,
         "business": business,
         "challenge": blind.for_schema(baseline["source_schema"]),
     }
+    if "calculations" in doc:
+        from .calculation import attach  # noqa: PLC0415 -- shares the native engine
+
+        result = attach(result)
+    return result
+
+
+def _validation_form(compiled):
+    """Source-review references have no authored presentation order.
+
+    JSON storage can sort document mapping keys and thus reorder the regenerated
+    reference lists. Compare their complete contents without changing frozen
+    products or treating duplicate/missing references as equivalent.
+    """
+    review = compiled.get("source_review")
+    if not isinstance(review, dict) or any(
+        not isinstance(review.get(key), list) for key in ("definitions", "edges")
+    ):
+        return compiled
+    return {**compiled, "source_review": {
+        **review,
+        "definitions": sorted(review["definitions"], key=digest),
+        "edges": sorted(review["edges"], key=digest),
+    }}
 
 
 def validate(model):
@@ -529,8 +620,11 @@ def validate(model):
     previous = {"format": REGISTRY, "definitions": {
         identity: {"identity": anchor} for identity, anchor in identities.items()
     }}
-    expected = compile_document(business["document"], model["source_schema"], previous=previous)
-    if business != expected:
+    if "calculations" in business["document"] or "compilation" in business:
+        change_mod.check_product(business["document"], business.get("compilation"))
+    expected = _compile_document(business["document"], model["source_schema"], previous=previous)
+    actual = {key: value for key, value in business.items() if key != "compilation"}
+    if _validation_form(actual) != _validation_form(expected):
         raise ValueError(
             "business identities, evidence or view references changed; "
             "rebuild through compiler.business"
@@ -539,9 +633,15 @@ def validate(model):
         raise ValueError(
             "source evaluation questions changed or disappeared; rebuild with compiler"
         )
+    from .calculation import validate as validate_calculations  # noqa: PLC0415
+
+    validate_calculations(model)
 
 
-def registry(model, previous):
+def registry(model, previous, *, change=None):
+    from .calculation_lineage import preserve  # noqa: PLC0415
+
+    lineage = preserve(previous, model["business"])
     definitions = model["business"]["definitions"]
     reserved = reservations(previous)
     entries = dict(previous.get("definitions", {}))
@@ -574,10 +674,17 @@ def registry(model, previous):
                              "identity": anchor}
     if any("identity" not in entry for entry in entries.values()):
         raise ValueError("replay canonical model history to migrate retired registry entries")
-    return {"format": REGISTRY, "definitions": entries}
+    if "compilation" not in model["business"] and not previous.get("compilations"):
+        return {"format": REGISTRY, "definitions": entries}
+    record = change_mod.resolve(document, change, previous)
+    if model["business"].get("compilation") != change_mod.proof(document, record):
+        change_mod.refuse("Registry provenance differs from the compiled model")
+    return {"format": REGISTRY, "definitions": entries,
+            **({"lineage": lineage} if lineage else {}),
+            "compilations": change_mod.retain(previous, document, change)}
 
 
-def load(path, *, registry_path=None):
+def load(path, *, registry_path=None, change=None):
     # The baseline checker is the established file/contract authority; reuse it
     # instead of introducing a second implementation of frozen snapshot checks.
     from tools.check_baselines import bundle, check  # noqa: PLC0415
@@ -587,7 +694,7 @@ def load(path, *, registry_path=None):
     doc = read_document(str(path))
     mapping(
         doc,
-        {"format", "namespace", "baseline", "documents", "definitions", "views", "translations"},
+        OVERLAY_REQUIRED | OVERLAY_OPTIONAL,
         {"format", "namespace", "baseline", "definitions"},
         "business overlay",
     )
@@ -601,7 +708,7 @@ def load(path, *, registry_path=None):
     data = json.loads(manifest.read_text(encoding="utf8"))
     ledger = Path(registry_path or path.with_suffix(".registry.json"))
     previous = json.loads(ledger.read_text(encoding="utf8")) if ledger.exists() else {}
-    return build(doc, bundle(manifest.parent / data["artifact"]), previous=previous)
+    return build(doc, bundle(manifest.parent / data["artifact"]), previous=previous, change=change)
 
 
 def write(path, data):
@@ -632,14 +739,20 @@ def main(argv=None):
         "--registry",
         help="operator's canonical identity/version registry; defaults beside the overlay",
     )
+    parser.add_argument(
+        "--change", help="JSON file containing intent and input_refs for a new compilation; "
+        "unchanged YAML can reuse its existing registry record",
+    )
     args = parser.parse_args(argv)
     if args.pack_html and not args.app:
         parser.error("--pack-html requires --app")
     try:
-        model = load(args.spec, registry_path=args.registry)
+        change = (json.loads(Path(args.change).read_text(encoding="utf8"))
+                  if args.change else None)
+        model = load(args.spec, registry_path=args.registry, change=change)
         path = Path(args.registry or str(Path(args.spec).with_suffix(".registry.json")))
         previous = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
-        checked = registry(model, previous)
+        checked = registry(model, previous, change=change)
         if args.check_app:
             from .html_export import model as read_model  # noqa: PLC0415
 
@@ -656,7 +769,11 @@ def main(argv=None):
             app.check_export(args.check_app, model, language=args.lang)
         if args.app:
             rendered = app.render(model, language=args.lang, packed=args.pack_html)
+            # Retain the explanation before publishing its derived graph. A
+            # registry write failure must not leave a new unrecorded export.
+            write(path, (json.dumps(checked, indent=2) + "\n").encode("utf8"))
             write(args.app, rendered.encode("utf8"))
+        elif change is not None and not args.check_app:
             write(path, (json.dumps(checked, indent=2) + "\n").encode("utf8"))
         print(
             json.dumps(

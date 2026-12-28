@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from hashlib import sha256
+
+import pytest
+import yaml
+from jsonschema import Draft202012Validator
+from playwright.sync_api import expect, sync_playwright
+
+from compiler import check_export
+from compiler.gateway import Denied, FileCapabilities
+from compiler.model_contract import Refused
+from compiler.publication import Publication
+from compiler.review import ReviewGateway
+from compiler.workspace import Workspace
+from tools.gitlab_stack import fixture_baseline
+
+
+def example(tmp_path):
+    baseline = fixture_baseline(tmp_path)
+    store = Workspace.create(tmp_path / "review.db", baseline, namespace="service", language="en")
+    obj = next(
+        o
+        for s in baseline["source_schema"]["sources"]
+        for o in s["objects"]
+        if o["name"] == "Tickets"
+    )
+    fields = {f["column"]: f["id"] for f in obj["fields"]}
+    inputs = {
+        "spec": {
+            "ontology": "Internal measures",
+            "types": {
+                "Item": {
+                    "label": "Private inputs",
+                    "id": "id",
+                    "props": {
+                        "id": {"type": "number", "owner": "source"},
+                        "amount": {
+                            "type": "number",
+                            "owner": "source",
+                            "nullable": True,
+                            "absent": "gap",
+                            "gap": "missing",
+                        },
+                    },
+                }
+            },
+            "hooks": {
+                "missing": {
+                    "label": "Private gap",
+                    "affects": ["total"],
+                    "resolve_when": "Verify the original record",
+                }
+            },
+            "nodes": {
+                "total": {"label": "Subtotal", "op": "select sum(amount) from Item"},
+                "unrelated": {"label": "Secret sibling", "op": "select count(*) from Item"},
+            },
+        },
+        "bindings": {"Item": {"object": obj["id"], "raw": "private-ledger", "fields": fields}},
+    }
+    result = {
+        "spec": {
+            "ontology": "Forecast",
+            "types": {},
+            "nodes": {
+                "net": {"label": "Projected volume", "op": "increment + upstream"},
+                "increment": {"op": "1", "because": "question", "label": "Estimate"},
+            },
+            "hooks": {
+                "question": {
+                    "label": "Unconfirmed",
+                    "affects": ["increment"],
+                    "resolve_when": "Check the estimate",
+                }
+            },
+        },
+        "imports": {"upstream": {"job": "detail", "node": "total"}},
+        "bindings": {},
+        "focus": "net",
+    }
+    contract = store.contract()
+    doc = contract["write"]["document_schema"]["examples"][0]
+    item = next(iter(doc["definitions"].values()))
+    item["calculation_refs"] = [{"job": "plan", "node": "net"}]
+    doc["views"] = {"public": {"label": "Plan", "definitions": list(doc["definitions"])}}
+    doc["default_view"] = "public"
+    doc["calculations"] = {"detail": inputs, "plan": result}
+    return store, doc
+
+
+def edit(store, doc, op="first", **extra):
+    return dict(
+        base_revision=store.head()["revision"],
+        operation_id=op,
+        model=yaml.safe_dump(doc, allow_unicode=True),
+        intent="private rationale",
+        input_refs=[{"kind": "comment", "ref": "private-message"}],
+        **extra,
+    )
+
+
+def test_calculation_preflight_and_disclosure(tmp_path):
+    store, doc = example(tmp_path)
+    request = edit(store, doc)
+    contract = store.contract()["write"]
+    Draft202012Validator(contract["document_schema"]).validate(doc)
+    assert contract["max_model_utf8_bytes"] == 8 * 1024**2
+    base = store.head()
+    preview = store.preflight(request=request, actor="author", view="business:public")
+    assert store.head() == base
+    assert preview["model_utf8_bytes"] == len(request["model"].encode())
+    store.apply(request, actor="author")
+    pin = store.head()
+    assert preview["revision"] == pin["revision"]
+    args = dict(workspace="main", view="business:public", **pin)
+    required = store.preflight(**pin, view="business:public")["calculation_nodes"]
+    assert (
+        required
+        == preview["calculation_nodes"]
+        == [
+            {"job": "detail", "node": "total"},
+            {"job": "plan", "node": "increment"},
+            {"job": "plan", "node": "net"},
+        ]
+    )
+    with pytest.raises(Refused, match="scope"):
+        Publication(**args).render(store)
+    pub = Publication(**args, calculation_nodes=required)
+    pair = pub.render(store)
+    line = pair["receipt"]["lineage"]
+    assert len(line["roots"]) == 1
+    assert len(line["nodes"]) == 3
+    assert 'href="#calc-' in pair["html"]
+    for medium in ("sheet", "html"):
+        assert "Projected volume" in pair[medium] and "Subtotal" in pair[medium]
+        assert "assumption" in pair[medium] and "restricted" in pair[medium]
+    assert pub.verify(store, **{k: pair[k].encode() for k in ("html", "sheet")}) == pair["receipt"]
+    for word in (
+        "Secret sibling",
+        "private-",
+        "private rationale",
+        "Private gap",
+        "Verify the original",
+    ):
+        assert word not in json.dumps(pair)
+    scoped = Publication(**args, calculation_nodes=[required[-1]]).render(store)
+    assert "Subtotal" not in json.dumps(scoped)
+    assert len(scoped["receipt"]["lineage"]["nodes"]) == 1
+    assert scoped["receipt"]["selection_digest"] != pair["receipt"]["selection_digest"]
+    with pytest.raises(Refused):
+        pub.verify(store, html=scoped["html"].encode(), sheet=scoped["sheet"].encode())
+
+
+def test_dropped_edge_and_missing_history(tmp_path):
+    store, doc = example(tmp_path)
+    request = edit(store, doc)
+    with pytest.raises(ValueError, match="intent"):
+        store.apply(
+            {k: v for k, v in request.items() if k not in ("intent", "input_refs")}, actor="a"
+        )
+    store.apply(request, actor="a")
+    for action in ("literal", "detach"):
+        altered = copy.deepcopy(doc)
+        if action == "literal":
+            job = altered["calculations"]["plan"]
+            job["spec"]["nodes"]["net"].update(op="8", because="question")
+            job["spec"]["hooks"]["question"]["affects"].append("net")
+        else:
+            item = next(iter(altered["definitions"].values()))
+            del item["calculation_refs"]
+            item["version"] += 1
+        with pytest.raises(Refused, match="lineage"):
+            store.apply(edit(store, altered, action), actor="a")
+    store.apply(edit(store, doc, "second"), actor="b")
+    pin = store.head()
+    assert store.preflight(**pin)["revisions_checked"] == 3
+    with closing(sqlite3.connect(tmp_path / "review.db")) as db:
+        db.execute("DELETE FROM operations WHERE id = 'first'")
+        db.commit()
+    with pytest.raises(Refused, match="history"):
+        store.checked_products(**pin)
+
+
+def test_native_links_and_restricted_reader(tmp_path):
+
+    store, doc = example(tmp_path)
+    store.apply(edit(store, doc), actor="author")
+    pin = store.head()
+    path = tmp_path / "graph.html"
+    path.write_bytes(store.read(product="html").encode())
+    publication = Publication(
+        "main", **pin, view="business:public", calculation_nodes=[{"job": "plan", "node": "net"}]
+    )
+    public = tmp_path / "selected.html"
+    public.write_bytes(publication.render(store)["html"].encode())
+    errors = []
+    with sync_playwright() as service:
+        browser = service.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(path.as_uri())
+            page.wait_for_function("typeof businessNodes !== 'undefined' && businessNodes.size > 0")
+            assert page.locator("#projection option[value^='calculation:']").count() == 2
+            assert page.locator("#projection option[value=all]").evaluate("n => n.hidden")
+            page.evaluate("() => select([...businessNodes.values()][0])")
+            page.locator("button[data-calculation-node=net]").click()
+            expect(page.locator("#projection")).to_have_value("calculation:plan:|")
+            page.locator("button[data-calculation-node=upstream]").click()
+            page.locator("button[data-calculation-node=total]").click()
+            expect(page.locator("#projection")).to_have_value("calculation:detail:|")
+            page.locator("button[data-calculation-source]").last.click()
+            expect(page.locator("#panel")).to_contain_text("amount")
+            page.goto(public.as_uri())
+            page.get_by_role("link", name="Projected volume").click()
+            expect(page.locator("article:target")).to_contain_text("8.0")
+            page.get_by_role("link", name="restricted calculation").first.click()
+            expect(page.locator("article:target")).to_contain_text("restricted calculation")
+            assert errors == []
+        finally:
+            browser.close()
+
+
+def test_large_utf8_document_and_private_protocol(tmp_path):
+
+    store, doc = example(tmp_path)
+    request = edit(store, doc)
+    request["model"] += "# " + "界" * 900_000
+    before = store.head()
+    messages = [
+        {"operation": "capabilities"},
+        {"operation": "preflight", "request": request, "view": "business:public"},
+    ]
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-m",
+            "compiler.workspace",
+            "--store",
+            str(store.path),
+            "--actor",
+            "author",
+        ],
+        input="".join(json.dumps(message, ensure_ascii=False) + "\n" for message in messages),
+        text=True,
+        encoding="utf8",
+        capture_output=True,
+        check=True,
+    )
+    caps, result = [json.loads(line)["result"] for line in run.stdout.splitlines()]
+    assert store.head() == before
+    assert caps["snapshot_complete"] and caps["calculation"] == "sudograph-calculation/v1"
+    assert result["model_utf8_bytes"] == len(request["model"].encode()) > 2 * 1024**2
+    assert result["revision"] == store.apply(request, actor="author")["revision"]
+    assert store.read(product="change")["input_refs"] == request["input_refs"]
+    request["model"] = "界" * (caps["max_model_utf8_bytes"] // 3 + 1)
+    with pytest.raises(Refused) as error:
+        store.preflight(request=request, actor="author")
+    assert error.value.code == "MODEL_LIMIT"
+    assert error.value.recovery["model_utf8_bytes"] > caps["max_model_utf8_bytes"]
+
+
+def test_projection_is_bound_to_the_host_not_the_caller(tmp_path):
+
+    store, doc = example(tmp_path)
+    store.apply(edit(store, doc), actor="author")
+    pin = store.head()
+    refs = store.preflight(**pin, view="business:public")["calculation_nodes"]
+    policy = tmp_path / "grants.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "credentials": [
+                    {
+                        "sha256": sha256(b"approved").hexdigest(),
+                        "subject": "reader",
+                        "grants": {"selected": ["export"]},
+                    }
+                ]
+            }
+        ),
+        encoding="utf8",
+    )
+    approved = [refs[-1]]
+    config = dict(workspace="main", **pin, view="business:public", calculation_nodes=approved)
+    gateway = ReviewGateway(
+        {"main": store}, FileCapabilities(policy), publications={"selected": config}
+    )
+    approved.extend(refs[:-1])
+    with pytest.raises(Refused):
+        gateway.execute("approved", "selected", "publication", calculation_nodes=refs)
+    with pytest.raises(Denied):
+        gateway.execute("approved", "main", "page")
+    pair = gateway.execute("approved", "selected", "publication")
+    assert "Subtotal" not in json.dumps(pair)
+    (node,) = pair["receipt"]["lineage"]["nodes"]
+    assert node["provisional"] and node["completeness"] == "partial"
+    html, sheet, scope = (tmp_path / key for key in ("view.html", "view.xml", "scope.json"))
+    html.write_bytes(pair["html"].encode())
+    sheet.write_bytes(pair["sheet"].encode())
+    args = [
+        str(html),
+        "--workspace",
+        str(store.path),
+        "--view",
+        "business:public",
+        "--revision",
+        pin["revision"],
+        "--context-digest",
+        pin["context_digest"],
+        "--sheet",
+        str(sheet),
+        "--calculation-nodes",
+        str(scope),
+    ]
+    scope.write_text(json.dumps([refs[-1]]))
+    assert check_export.main(args) == 0
+    scope.write_text(json.dumps(refs))
+    assert check_export.main(args) == 2
+    config["calculation_nodes"] = [*refs, {"job": "detail", "node": "unrelated"}]
+    with pytest.raises(Refused, match="scope"):
+        Publication(**config).render(store)
+
+
+def test_merge_replays_submitted_branch_and_all_original_inputs(tmp_path):
+    store, doc = example(tmp_path)
+    store.apply(edit(store, doc), actor="a")
+    left = copy.deepcopy(doc)
+    left["views"]["public"]["label"] = "Changed label"
+    right = copy.deepcopy(doc)
+    right["calculations"]["plan"]["spec"]["nodes"]["net"]["label"] = "Different label"
+    old = store.head()
+    second = edit(store, right, "other")
+    store.apply(edit(store, left, "changed"), actor="a")
+    merged = store.apply(second, actor="b")
+    assert merged["merged"]
+    assert store.preflight(**store.head())["revisions_checked"] == 4
+    assert store.apply(second, actor="b") == merged
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("UPDATE merge_inputs SET content=content || ' '")
+        db.commit()
+    with pytest.raises(Refused, match="history"):
+        store.checked_products(**store.head())
+    assert store.preflight(**old)["revisions_checked"] == 2
+
+
+@pytest.mark.parametrize("target", ["receipt", "actor", "context", "html", "registry", "model"])
+def test_tampering_with_an_ancestor_refuses_current_export(tmp_path, target):
+    store, doc = example(tmp_path)
+    first = store.apply(edit(store, doc), actor="a")
+    store.apply(edit(store, doc, "later"), actor="b")
+    with closing(sqlite3.connect(store.path)) as db:
+        if target == "receipt":
+            db.execute("UPDATE operations SET receipt=json_set(receipt,'$.intent','replacement')")
+        else:
+            db.execute(
+                f"UPDATE revisions SET {target}={target}||' ' WHERE id=?", (first["revision"],)
+            )
+        db.commit()
+    with pytest.raises(Refused):
+        store.checked_products(**store.head())
+
+
+def test_case_and_floor_include_unselected_branches_in_lineage(tmp_path):
+    store, doc = example(tmp_path)
+    job = doc["calculations"]["plan"]
+    job["spec"]["nodes"]["net"]["op"] = (
+        "CASE WHEN upstream > 0 THEN FLOOR(upstream) ELSE increment END"
+    )
+    store.apply(edit(store, doc), actor="a")
+    refs = store.preflight(**store.head(), view="business:public")["calculation_nodes"]
+    assert {r["node"] for r in refs} == {"total", "increment", "net"}
+    result = store.read(product="model")["execution"]["jobs"]["plan"]
+    assert result["values"]["|"]["net"] == 7
+
+
+def test_invalid_job_and_binding_never_advance_head(tmp_path):
+    store, doc = example(tmp_path)
+    original = store.head()
+    for field in ("cycle", "field", "path", "missing", "shadow"):
+        bad = copy.deepcopy(doc)
+        plan = bad["calculations"]["plan"]
+        detail = bad["calculations"]["detail"]
+        if field == "cycle":
+            plan["imports"]["upstream"] = {"job": "plan", "node": "net"}
+        elif field == "field":
+            detail["bindings"]["Item"]["fields"]["amount"] = "not-a-field"
+        elif field == "path":
+            detail["spec"]["types"]["Item"]["backing"] = "not-a-binding"
+        elif field == "missing":
+            del bad["calculations"]["detail"]
+        else:
+            plan["imports"]["net"] = {"job": "detail", "node": "total"}
+        with pytest.raises(ValueError):
+            store.apply(edit(store, bad), actor="a")
+        assert store.head() == original
