@@ -13,7 +13,8 @@ import yaml
 from jsonschema import Draft202012Validator
 from playwright.sync_api import expect, sync_playwright
 
-from compiler import check_export
+from compiler import app, check_export
+from compiler.context import Reader
 from compiler.gateway import Denied, FileCapabilities
 from compiler.model_contract import Refused
 from compiler.publication import Publication
@@ -403,3 +404,106 @@ def test_invalid_job_and_binding_never_advance_head(tmp_path):
         with pytest.raises(ValueError):
             store.apply(edit(store, bad), actor="a")
         assert store.head() == original
+
+
+def test_replay_reports_first_mismatching_products_without_echoing_payloads(tmp_path, capsys):
+    store, doc = example(tmp_path)
+    store.apply(edit(store, doc), actor="a")
+    pin = store.head()
+    with closing(sqlite3.connect(store.path)) as db:
+        # Keep the revision, model and context digest intact. In particular,
+        # comparing only the digest would miss the changed rendered context.
+        db.execute(
+            "UPDATE revisions SET context=json_set(context, '$.blocks[0].text', ?, "
+            "'$.blocks[0].id', ?, '$.text', ?), html=html||? WHERE parent IS NULL",
+            ("private-source", "private-id", "private-text", "private-markup"),
+        )
+        db.commit()
+    original = sha256(store.path.read_bytes()).digest()
+    with pytest.raises(Refused) as caught:
+        store.preflight(**pin, view="business:public")
+    err = caught.value
+    assert (err.code, err.status) == ("PUBLICATION_DRIFT", 409)
+    assert err.recovery["revision_index"] == 1
+    assert err.recovery["revision_count"] == 2
+    assert err.recovery["mismatches"] == ["context", "html"]
+    assert err.recovery["context_blocks"] == ["source_catalog"]
+    assert err.recovery["action"]
+    assert "private" not in json.dumps([err.reason, err.recovery])
+    path = tmp_path / "reader.html"
+    path.write_bytes(store.read(product="html").encode())
+    assert check_export.main([
+        str(path), "--workspace", str(store.path), "--revision", pin["revision"],
+        "--context-digest", pin["context_digest"],
+    ]) == 2
+    refusal = capsys.readouterr().err
+    assert "revision 1/2 (context, html)" in refusal
+    assert "private" not in refusal
+    assert sha256(store.path.read_bytes()).digest() == original
+
+
+def test_replay_reports_multiple_mismatches_on_a_non_root_revision(tmp_path):
+    store, doc = example(tmp_path)
+    store.apply(edit(store, doc), actor="a")
+    pin = store.head()
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute(
+            "UPDATE revisions SET registry=registry||' ', model=model||' ' WHERE id=?",
+            (pin["revision"],),
+        )
+        db.commit()
+    with pytest.raises(Refused) as caught:
+        store.preflight(**pin)
+    assert caught.value.code == "PUBLICATION_DRIFT"
+    details = caught.value.recovery
+    assert details["revision_index"] == details["revision_count"] == 2
+    assert details["mismatches"] == ["registry", "model"]
+
+
+def test_source_archive_requires_the_whole_historical_packet_and_reader(tmp_path, monkeypatch):
+    store, doc = example(tmp_path)
+    pin = store.head()
+    native = store.read(product="context")
+    # A source-only renderer consumed the canonical stored model and the first
+    # calculation-aware prompt before there was a dedicated calculation UI.
+    model = store.read(product="model")
+    pack = Reader.pack
+    with monkeypatch.context() as patch:
+        patch.setattr(Reader, "pack", lambda self: pack(self, _archive=True))
+        packet = Reader(model, revision=pin["revision"], transport="mcp").pack()
+        html = app.render(model, language="en")
+    assert native["context_digest"] == packet["context_digest"]
+    assert native["blocks"] != packet["blocks"]
+    assert html != store.read(product="html")
+
+    def save(context, reader):
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute(
+                "UPDATE revisions SET context=?, html=? WHERE parent IS NULL",
+                (json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                 reader),
+            )
+            db.commit()
+
+    save(packet, html)
+    before = sha256(store.path.read_bytes()).digest()
+    products = store.checked_products(**pin)
+    assert products["context"] == packet and products["html"] == html
+    assert sha256(store.path.read_bytes()).digest() == before
+    store.apply(edit(store, doc), actor="a")
+    assert store.preflight(**store.head(), view="business:public")["revisions_checked"] == 2
+    path = tmp_path / "historical.html"
+    path.write_bytes(html.encode())
+    assert store.verify_export(path, **pin)["revision"] == pin["revision"]
+    for saved, reader in (
+        (native, html),
+        (packet, html + " "),
+        (packet, html.replace("const BUNDLE = ", "const BUNDLE =  ", 1)),
+        (packet, html.replace(pin["revision"], "wrong", 1)),
+    ):
+        assert saved != packet or reader != html
+        save(saved, reader)
+        with pytest.raises(Refused) as caught:
+            store.preflight(**store.head())
+        assert caught.value.code == "PUBLICATION_DRIFT"
+        assert caught.value.recovery["revision_index"] == 1

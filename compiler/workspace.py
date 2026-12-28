@@ -35,6 +35,25 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _changed_blocks(saved, packet):
+    """Name only compiler-defined slots. Never echo stored IDs, text or row data."""
+    try:
+        stored = json.loads(saved)
+    except (ValueError, RecursionError):
+        return ["invalid_packet"]
+    blocks = stored.get("blocks") if isinstance(stored, dict) else None
+    if not isinstance(blocks, list):
+        return ["invalid_packet"]
+    expected = packet["blocks"]
+    changed = [
+        block["id"] for i, block in enumerate(expected)
+        if i >= len(blocks) or blocks[i] != block
+    ]
+    if len(blocks) > len(expected):
+        changed.append("extra_blocks")
+    return changed
+
+
 def _dump(value):
     return yaml.safe_dump(value, allow_unicode=True, sort_keys=False)
 
@@ -209,7 +228,7 @@ class Workspace:
         return store
 
     @staticmethod
-    def _compile(content, model, registry, settings, *, parent, change=None, archive=None):
+    def _derive(content, model, registry, settings, *, parent, change, archived=False):
         identity = {
             "parent": parent,
             "content": content,
@@ -235,18 +254,19 @@ class Workspace:
                 **({"record_delivery": "live"} if is_live else {}),
             },
         }
-        if change is not None or archive is not None:
+        if change is not None or archived:
             model = json.loads(_json(model))
         packet = Reader(
             model, revision=revision, pointers=settings["pointers"], transport="mcp"
-        ).pack(_archive=archive is not None)
-        if archive is None:
-            html = app.render(model, language=settings["language"])
-        elif calculation_archive.matches(archive, model, packet, settings["language"]):
-            html = archive
-        else:
-            raise Refused("PUBLICATION_DRIFT", "Archived publication differs from its compiler",
-                          "Restore the complete original revision", 409)
+        ).pack(_archive=archived)
+        return revision, model, packet
+
+    @classmethod
+    def _compile(cls, content, model, registry, settings, *, parent, change=None):
+        revision, model, packet = cls._derive(
+            content, model, registry, settings, parent=parent, change=change
+        )
+        html = app.render(model, language=settings["language"])
         return revision, {"model": model, "context": packet, "html": html}
 
     @staticmethod
@@ -439,7 +459,7 @@ class Workspace:
             chain[target] = link["parent"]
             target = link["parent"]
         previous, seen = {}, set()
-        for identity in reversed(chain):
+        for index, identity in enumerate(reversed(chain), start=1):
             row = self._row(db, identity)
             change = self._change(db, row, seen)
             archived = calculation_archive.recognizes(row["html"])
@@ -455,33 +475,62 @@ class Workspace:
                 registry.pop("lineage", None)
                 if "calculation_views" in model:
                     model["views"] = {"|": next(iter(model["calculation_views"].values()))}
-            actual, products = self._compile(
-                row["content"],
-                model,
-                registry,
-                settings,
-                parent=row["parent"],
-                change=change,
-                archive=row["html"] if archived else None,
+            actual, model, packet = self._derive(
+                row["content"], model, registry, settings,
+                parent=row["parent"], change=change, archived=archived,
+            )
+            language = settings["language"]
+            html_matches = (
+                calculation_archive.matches(row["html"], model, packet, language)
+                if archived else app.render(model, language=language) == row["html"]
             )
             if (
-                actual != identity
-                or _json(registry) != row["registry"]
-                or _json(products["model"]) != row["model"]
-                or _json(products["context"]) != row["context"]
-                or products["html"] != row["html"]
+                row["parent"] is None and not archived and "business" not in model
+                and not html_matches and _json(packet) != row["context"]
             ):
+                # The source-only UI predates the dedicated calculation renderer.
+                # Accept one complete historical pair, never fields from two editions.
+                canonical = json.loads(_json(model))
+                legacy = Reader(
+                    canonical, revision=actual, pointers=settings["pointers"], transport="mcp"
+                ).pack(_archive=True)
+                if _json(legacy) == row["context"] and calculation_archive.matches(
+                    row["html"], canonical, legacy, language, source_root=True
+                ):
+                    model, packet = canonical, legacy
+                    html_matches = True
+            checks = {
+                "revision": actual == identity,
+                "registry": _json(registry) == row["registry"],
+                "model": _json(model) == row["model"],
+                "context": _json(packet) == row["context"],
+                "html": html_matches,
+            }
+            if not all(checks.values()):
+                mismatches = [name for name, ok in checks.items() if not ok]
+                recovery = {
+                    "action": "Restore the original source, compiler and products before export",
+                    "revision_index": index,
+                    "revision_count": len(chain),
+                    "mismatches": mismatches,
+                }
+                if not checks["context"]:
+                    recovery["context_blocks"] = _changed_blocks(row["context"], packet)
                 raise Refused(
                     "PUBLICATION_DRIFT",
-                    "Stored publication differs from the checked revision",
-                    "Restore the original source, compiler and products before publishing",
+                    f"Stored publication differs at revision {index}/{len(chain)} "
+                    f"({', '.join(mismatches)})",
+                    recovery,
                     409,
                 )
             previous = json.loads(row["registry"])
             if archived and model.get("business"):
                 previous["lineage"] = sorted(calculation_lineage.obligations(model["business"]))
             seen.add(identity)
-        return {**products, "language": settings["language"], "revisions_checked": len(seen)}
+        return {
+            "model": model, "context": packet, "html": row["html"],
+            "language": language, "revisions_checked": len(seen),
+        }
 
     def checked_products(self, *, revision, context_digest):
         """Rebuild every committed ancestor in one consistent database snapshot."""
