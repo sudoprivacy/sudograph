@@ -72,7 +72,8 @@ def main(argv=None):
         return 0
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
         print(f"Export refused: {exc}", file=sys.stderr)
-        if isinstance(exc, Refused) and exc.code == "PUBLICATION_DRIFT":
+        if (isinstance(exc, Refused) and isinstance(exc.recovery, dict)
+                and "revision_index" in exc.recovery):
             print(json.dumps(exc.recovery, sort_keys=True), file=sys.stderr)
         return 2
 

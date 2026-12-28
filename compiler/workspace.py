@@ -36,6 +36,21 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+@contextmanager
+def _replay_step(index, total):
+    position = {"revision_index": index, "revision_count": total, "revisions_checked": index - 1}
+    try:
+        yield
+    except Refused as exc:
+        recovery = exc.recovery if isinstance(exc.recovery, dict) else {"action": exc.recovery}
+        raise Refused(exc.code, exc.reason, {**recovery, **position}, exc.status) from exc
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise Refused(
+            "PUBLICATION_INVALID", "A stored revision could not be rebuilt",
+            {**position, "action": "Check the original model inputs and compiler edition"}, 409,
+        ) from exc
+
+
 def _changed_blocks(saved, packet):
     """Name only compiler-defined slots. Never echo stored IDs, text or row data."""
     try:
@@ -548,7 +563,7 @@ class Workspace:
         return current
 
     @calculation.compilation()
-    def _replay(self, db, settings, revision):
+    def _replay(self, db, settings, revision, *, audit=False):
         chain = {}
         target = revision
         while target is not None:
@@ -567,58 +582,89 @@ class Workspace:
             chain[target] = link["parent"]
             target = link["parent"]
         previous, seen = {}, set()
+        legacy, breaks = None, []
         for index, identity in enumerate(reversed(chain), start=1):
-            row = self._row(db, identity)
-            change = self._change(db, row, seen)
-            archived = calculation_archive.recognizes(row["html"])
-            inputs = {k: change[k] for k in ("intent", "input_refs")} if change else None
-            model, registry = compile_model(
-                row["content"],
-                settings["baseline"],
-                previous,
-                namespace=settings["namespace"],
-                change=inputs,
-            )
-            if archived:
-                registry.pop("lineage", None)
-            actual, model, packet = self._rebuild(
-                row, model, registry, settings, change=change, archived=archived
-            )
-            language = settings["language"]
-            html_matches = (
-                calculation_archive.matches(row["html"], model, packet, language)
-                if archived else app.render(model, language=language) == row["html"]
-            )
-            checks = {
-                "revision": actual == identity,
-                "registry": _json(registry) == row["registry"],
-                "model": _json(model) == row["model"],
-                "context": _json(packet) == row["context"],
-                "html": html_matches,
-            }
-            if not all(checks.values()):
-                mismatches = [name for name, ok in checks.items() if not ok]
-                recovery = {
-                    "action": "Restore the original source, compiler and products before export",
-                    "revision_index": index,
-                    "revision_count": len(chain),
-                    "mismatches": mismatches,
-                }
-                if not checks["model"]:
-                    recovery["model_drift"] = _model_drift(row["model"], model)
-                if not checks["context"]:
-                    recovery["context_blocks"] = _changed_blocks(row["context"], packet)
-                raise Refused(
-                    "PUBLICATION_DRIFT",
-                    f"Stored publication differs at revision {index}/{len(chain)} "
-                    f"({', '.join(mismatches)})",
-                    recovery,
-                    409,
+            with _replay_step(index, len(chain)):
+                row = self._row(db, identity)
+                change = self._change(db, row, seen)
+                archived = calculation_archive.recognizes(row["html"])
+                if legacy is not None and legacy.required and not archived:
+                    previous["lineage"] = sorted(legacy.required)
+                inputs = {k: change[k] for k in ("intent", "input_refs")} if change else None
+                model, registry = compile_model(
+                    row["content"],
+                    settings["baseline"],
+                    previous,
+                    namespace=settings["namespace"],
+                    change=inputs,
                 )
-            previous = json.loads(row["registry"])
-            if archived and model.get("business"):
-                previous["lineage"] = sorted(calculation_lineage.obligations(model["business"]))
-            seen.add(identity)
+                if archived:
+                    registry.pop("lineage", None)
+                actual, model, packet = self._rebuild(
+                    row, model, registry, settings, change=change, archived=archived
+                )
+                language = settings["language"]
+                html_matches = (
+                    calculation_archive.matches(row["html"], model, packet, language)
+                    if archived else app.render(model, language=language) == row["html"]
+                )
+                checks = {
+                    "revision": actual == identity,
+                    "registry": _json(registry) == row["registry"],
+                    "model": _json(model) == row["model"],
+                    "context": _json(packet) == row["context"],
+                    "html": html_matches,
+                }
+                if not all(checks.values()):
+                    mismatches = [name for name, ok in checks.items() if not ok]
+                    recovery = {
+                        "action": "Restore the original source, compiler and products",
+                        "revision_index": index,
+                        "revision_count": len(chain),
+                        "mismatches": mismatches,
+                    }
+                    if not checks["model"]:
+                        recovery["model_drift"] = _model_drift(row["model"], model)
+                    if not checks["context"]:
+                        recovery["context_blocks"] = _changed_blocks(row["context"], packet)
+                    raise Refused(
+                        "PUBLICATION_DRIFT",
+                        f"Stored publication differs at revision {index}/{len(chain)} "
+                        f"({', '.join(mismatches)})",
+                        recovery,
+                        409,
+                    )
+                # These editions predate the lineage registry. Compare the
+                # independently rebuilt graphs only AFTER the complete historical
+                # products match. Never reinterpret a new-format registry as old.
+                previous = json.loads(row["registry"])
+                snapshot = (
+                    calculation_lineage.HistoryInputs(model.get("business")) if archived else None
+                )
+                if legacy is not None and snapshot is not None:
+                    loss = snapshot.losses_from(legacy)
+                    if loss:
+                        event = {"revision_index": index, **loss}
+                        if not audit:
+                            raise Refused(
+                                "LINEAGE_LOST",
+                                "The historical edit dropped recorded calculation lineage",
+                                {
+                                    "action": "Use audit_history to inspect the original chain. "
+                                              "Restore inputs before publishing.",
+                                    "lineage_break": event,
+                                },
+                                409,
+                            )
+                        breaks.append(event)
+                legacy = snapshot
+                seen.add(identity)
+        if audit:
+            return {
+                "revision": revision, "context_digest": packet["context_digest"],
+                "revisions_checked": len(seen), "lineage_breaks": breaks,
+                "lineage_preserved": not breaks, "publication_authorized": False,
+            }
         return {
             "model": model, "context": packet, "html": row["html"],
             "language": language, "revisions_checked": len(seen),
@@ -626,6 +672,13 @@ class Workspace:
 
     def checked_products(self, *, revision, context_digest):
         """Rebuild every committed ancestor in one consistent database snapshot."""
+        return self._pinned_replay(revision, context_digest, audit=False)
+
+    def audit_history(self, *, revision, context_digest):
+        """Verify historical bytes and report structural breaks. Never return products."""
+        return self._pinned_replay(revision, context_digest, audit=True)
+
+    def _pinned_replay(self, revision, context_digest, *, audit):
         if not all(isinstance(value, str) and value for value in (revision, context_digest)):
             raise Refused(
                 "PUBLICATION_PIN",
@@ -637,8 +690,10 @@ class Workspace:
             settings = json.loads(
                 db.execute("SELECT payload FROM settings WHERE id=1").fetchone()[0]
             )
-            products = self._replay(db, settings, revision)
-        if products["context"]["context_digest"] != context_digest:
+            db.execute("PRAGMA query_only=ON")
+            products = self._replay(db, settings, revision, audit=audit)
+        actual = products["context_digest"] if audit else products["context"]["context_digest"]
+        if actual != context_digest:
             raise Refused(
                 "CONTEXT_STALE",
                 "Context digest does not match this revision",
@@ -766,6 +821,7 @@ class Workspace:
             "change": change_mod.FORMAT,
             "lineage": calculation_lineage.FORMAT,
             "replay": "root-to-revision",
+            "history_audit": "audit_history",
             "snapshot_complete": bool(settings["baseline"]["source_schema"].get("record_complete")),
             "calculation_write_requires": ["intent", "input_refs"],
             "publication": {"operator_scope":"calculation_nodes", "named_bases":False,
@@ -877,7 +933,9 @@ class Workspace:
             if prior.get("compilations") and not trace:
                 change_mod.refuse("This history requires intent and input_refs")
             if prior.get("compilations") and "lineage" not in prior:
-                overlay = json.loads(current["model"]).get("business")
+                if not preview:
+                    history = self._replay(db, settings, current["id"])
+                overlay = history["model"].get("business")
                 if overlay:
                     prior["lineage"] = sorted(calculation_lineage.obligations(overlay))
             # Validate the author's branch first, before attempting a merge.
@@ -995,6 +1053,12 @@ def main():
                 result = store.preflight(actor=args.actor, **{
                     k:v for k,v in request.items() if k != "operation"
                 })
+            elif operation == "audit_history" and set(request) == {
+                "operation", "revision", "context_digest"
+            }:
+                result = store.audit_history(
+                    revision=request["revision"], context_digest=request["context_digest"]
+                )
             elif operation == "overview" and set(request) == {"operation"}:
                 result = store.overview()
             elif operation == "apply" and set(request) == {"operation", "request"}:
