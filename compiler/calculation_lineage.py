@@ -92,13 +92,60 @@ def _roots(overlay, identities):
     }
 
 
+def _requirements(overlay, edges):
+    for key, items in _roots(overlay, overlay["definitions"]).items():
+        for item in items:
+            yield business.digest([key, item]), ("definition", None)
+    jobs = overlay["document"].get("calculations", {})
+    for key, inputs in edges.items():
+        imported = key[1] in jobs[key[0]].get("imports", {})
+        for item in inputs:
+            kind = "import" if imported else item[0]
+            yield business.digest([list(key), list(item)]), (kind, key)
+
+
 def obligations(overlay):
     """Even an equal-valued rewrite must preserve prior dependencies."""
-    roots = _roots(overlay, overlay["definitions"])
-    edges = graph(overlay)
-    return {business.digest([key, item]) for key, items in roots.items() for item in items} | {
-        business.digest([list(key), list(item)]) for key, inputs in edges.items() for item in inputs
-    }
+    return {key for key, _ in _requirements(overlay, graph(overlay))}
+
+
+class HistoryInputs:
+    """Private structural comparison. Keep no row data, labels or output values."""
+
+    def __init__(self, overlay):
+        self.edges = graph(overlay) if overlay else {}
+        self.required = dict(_requirements(overlay, self.edges)) if overlay else {}
+
+    def _sources(self, root):
+        return {
+            edge for key in _reachable(self.edges, root)
+            for edge in self.edges[key] if edge[0] == "source"
+        }
+
+    def _change(self, previous, root):
+        if root not in self.edges:
+            return "removed"
+        before, after = previous._sources(root), self._sources(root)
+        if not before:
+            return "gained" if after else "unbound"
+        if not after:
+            return "lost"
+        if before <= after:
+            return "retained"
+        return "partial" if before & after else "disjoint"
+
+    def losses_from(self, previous):
+        """Compare each affected origin, not the model-wide pool of sources."""
+        lost = previous.required.keys() - self.required.keys()
+        if not lost:
+            return None
+        added = self.required.keys() - previous.required.keys()
+        affected = {previous.required[k][1] for k in lost} - {None}
+        return {
+            "removed": dict(Counter(previous.required[k][0] for k in lost)),
+            "added": dict(Counter(self.required[k][0] for k in added)),
+            "affected_source_paths": dict(Counter(self._change(previous, k) for k in affected)),
+        }
 
 
 def preserve(previous, overlay):

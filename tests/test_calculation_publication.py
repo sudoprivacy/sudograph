@@ -13,10 +13,17 @@ import yaml
 from jsonschema import Draft202012Validator
 from playwright.sync_api import expect, sync_playwright
 
-from compiler import app, calculation_archive, calculation_lineage, calculation_link, check_export
+from compiler import (
+    app,
+    business,
+    calculation_archive,
+    calculation_lineage,
+    calculation_link,
+    check_export,
+)
 from compiler.context import Reader
 from compiler.gateway import Denied, FileCapabilities
-from compiler.model_contract import Refused
+from compiler.model_contract import Refused, compile_model
 from compiler.publication import Publication
 from compiler.review import ReviewGateway
 from compiler.workspace import Workspace
@@ -607,6 +614,169 @@ def test_archived_alias_order_must_come_from_the_author_document(
         assert caught.value.code == "PUBLICATION_DRIFT"
         assert caught.value.recovery["revision_index"] == 2
         assert caught.value.recovery["model_drift"]["view_fields"] == {"nodes": 1}
+
+
+def _write_archive(store, request, monkeypatch):
+    """Produce the original receipt and products without a modern lineage registry."""
+    actor, content = "author", request["model"]
+    parent = request["base_revision"]
+    trace = {k: request[k] for k in ("intent", "input_refs")}
+    change = {**trace, "actor": actor, "operation_id": request["operation_id"],
+              "base_revision": parent}
+    registry = store.read(product="registry")
+    with store._db(write=True) as db:
+        settings = json.loads(db.execute("SELECT payload FROM settings").fetchone()[0])
+        model, registry = compile_model(
+            content, settings["baseline"], registry, namespace=settings["namespace"], change=trace
+        )
+        registry.pop("lineage", None)
+        model["views"] = {"|": next(iter(model["calculation_views"].values()))}
+        with monkeypatch.context() as patch:
+            patch.setattr(calculation_lineage, "graph", lambda _: {})
+            revision, products = Workspace._compile(
+                content, model, registry, settings, parent=parent, change=change
+            )
+        store._insert(db, revision, parent=parent, content=content, registry=registry,
+                      products=products, actor=actor)
+        db.execute("UPDATE head SET revision=?", (revision,))
+        receipt = {
+            **change, "format": "sudograph-workspace/v1", "revision": revision,
+            "context_digest": products["context"]["context_digest"],
+            "parent_revision": parent, "merged": False,
+        }
+        db.execute("INSERT INTO operations VALUES (?,?,?)", (
+            request["operation_id"], business.digest({"request": request, "actor": actor}),
+            json.dumps(receipt),
+        ))
+    return products["html"]
+
+
+def _discontinuous_archive(tmp_path, monkeypatch):
+    store, doc = example(tmp_path)
+    # One source edge is replaced by an import. That input source still exists
+    # elsewhere in the graph. Global inventory equality cannot prove continuity.
+    jobs = doc["calculations"]
+    jobs["detail"]["spec"]["nodes"]["extra"] = {"op": "select sum(amount) from Item"}
+    original_html = store.read(product="html")
+    first = _write_archive(store, edit(store, doc), monkeypatch)
+    prior = store.head()
+    jobs["detail"]["spec"]["nodes"]["total"]["op"] = "unrelated"
+    jobs["plan"]["imports"]["upstream"]["node"] = "extra"
+    second = _write_archive(store, edit(store, doc, "replace"), monkeypatch)
+    doc["views"]["public"]["label"] = "Later"
+    third = _write_archive(store, edit(store, doc, "later"), monkeypatch)
+    _, _, payload = first.partition("const BUNDLE = ")
+    bundle, end = json.JSONDecoder().raw_decode(payload)
+    tail = payload[end:]
+    assets = {k: bundle["ui"][k] for k in ("catalogs", "reader_policy", "subgraph_contract")}
+    digest = sha256(json.dumps(assets, ensure_ascii=False).encode()).hexdigest()
+    key = (len(tail), sha256(tail.encode()).hexdigest())
+    monkeypatch.setitem(calculation_archive._RENDERERS, key, digest)
+    native = store.read(revision=prior["revision"], product="html")
+    assert native == first and second != third
+    # The source-only registration predates this synthetic renderer edition.
+    recognizes = calculation_archive.recognizes
+    monkeypatch.setattr(calculation_archive, "recognizes",
+                        lambda html: html != original_html and recognizes(html))
+    return store, prior, doc
+
+
+def test_history_replay_is_not_publication_or_edit_permission(tmp_path, monkeypatch):
+    store, prior, doc = _discontinuous_archive(tmp_path, monkeypatch)
+    pin = store.head()
+    original = sha256(store.path.read_bytes()).digest()
+    assert store.preflight(**prior)["revisions_checked"] == 2
+    with pytest.raises(Refused) as stop:
+        store.preflight(**pin)
+    assert stop.value.code == "LINEAGE_LOST"
+    refusal = stop.value.recovery
+    assert refusal["revision_index"] == 3 and refusal["revision_count"] == 4
+    assert refusal["revisions_checked"] == 2
+    report = store.audit_history(**pin)
+    assert report["revisions_checked"] == 4 and not report["publication_authorized"]
+    assert not report["lineage_preserved"]
+    breakdown, = report["lineage_breaks"]
+    assert breakdown["revision_index"] == 3
+    assert breakdown["removed"] == {"source": 2, "import": 1}
+    assert breakdown["added"] == {"node": 1, "import": 1}
+    assert breakdown["affected_source_paths"] == {"partial": 1, "retained": 1}
+    assert refusal["lineage_break"] == breakdown
+    assert not {"model", "html", "context", "registry"} & report.keys()
+    for text in ("private", "unrelated", "detail", "upstream", "Projected", "amount"):
+        assert text not in json.dumps([report, refusal])
+    with pytest.raises(Refused, match="lineage"):
+        Publication("original", **pin, view="business:public").render(store)
+    with pytest.raises(Refused, match="lineage"):
+        store.apply(edit(store, doc, "again"), actor="next")
+    with pytest.raises(Refused) as stale:
+        store.audit_history(revision=pin["revision"], context_digest="wrong")
+    assert stale.value.code == "CONTEXT_STALE"
+    assert store.head() == pin and sha256(store.path.read_bytes()).digest() == original
+
+
+@pytest.mark.parametrize("damage", ["receipt", "html", "registry"])
+def test_audit_rejects_damage_after_a_historical_break(tmp_path, monkeypatch, damage):
+    store, _, _ = _discontinuous_archive(tmp_path, monkeypatch)
+    pin = store.head()
+    with store._db(write=True) as db:
+        if damage == "receipt":
+            db.execute("DELETE FROM operations WHERE id='later'")
+        elif damage == "html":
+            db.execute("UPDATE revisions SET html=' '||html WHERE id=?", (pin["revision"],))
+        else:
+            db.execute("UPDATE revisions SET registry=registry||' ' WHERE id=?", (pin["revision"],))
+    with pytest.raises(Refused) as caught:
+        store.audit_history(**pin)
+    assert caught.value.code == ("PUBLICATION_HISTORY" if damage == "receipt"
+                                 else "PUBLICATION_DRIFT")
+    assert caught.value.recovery["revision_index"] == 4
+    assert caught.value.recovery["revisions_checked"] == 3
+
+
+def test_history_counts_disjoint_and_lost_sources_per_formula(tmp_path):
+    _, doc = example(tmp_path)
+    jobs = doc["calculations"]
+    jobs["alternative"] = copy.deepcopy(jobs["detail"])
+    jobs["alternative"]["bindings"]["Item"]["object"] = "other-object"
+    jobs["detail"]["spec"]["nodes"]["sibling"] = {"op": "select sum(amount) from Item"}
+    overlay = {"document": doc, "definitions": {}}
+    before = calculation_lineage.HistoryInputs(overlay)
+    assert set(before.required) == calculation_lineage.obligations(overlay)
+    jobs["detail"]["imports"] = {"new_input": {"job": "alternative", "node": "total"}}
+    # The original object and field are still in use by the sibling.
+    jobs["detail"]["spec"]["nodes"]["total"]["op"] = "new_input"
+    changed = calculation_lineage.HistoryInputs(overlay)
+    assert changed.losses_from(before) == {
+        "removed": {"source": 2}, "added": {"import": 1, "node": 1},
+        "affected_source_paths": {"disjoint": 1},
+    }
+    jobs["detail"]["spec"]["nodes"]["total"]["op"] = "7"
+    flattened = calculation_lineage.HistoryInputs(overlay)
+    assert flattened.losses_from(changed)["affected_source_paths"] == {"lost": 1}
+    assert flattened.losses_from(flattened) is None
+
+
+def test_history_audit_is_explicit_and_returns_no_export(tmp_path):
+    store, doc = example(tmp_path)
+    store.apply(edit(store, doc), actor="a")
+    pin = store.head()
+    assert store.capabilities()["history_audit"] == "audit_history"
+    messages = [
+        {"operation": "audit_history", **pin},
+        {"operation": "audit_history", **pin, "allow_loss": True},
+        {"operation": "preflight", **pin, "audit": True},
+    ]
+    run = subprocess.run(
+        [sys.executable, "-m", "compiler.workspace", "--store", str(store.path), "--actor", "a"],
+        input="".join(json.dumps(message) + "\n" for message in messages),
+        text=True, capture_output=True, check=True,
+    )
+    valid, *invalid = map(json.loads, run.stdout.splitlines())
+    assert valid["result"] == {
+        **pin, "revisions_checked": 2, "lineage_preserved": True, "lineage_breaks": [],
+        "publication_authorized": False,
+    }
+    assert len(invalid) == 2 and all(not response["ok"] for response in invalid)
 
 
 def test_source_archive_requires_the_whole_historical_packet_and_reader(tmp_path, monkeypatch):
