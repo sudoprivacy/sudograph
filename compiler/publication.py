@@ -177,10 +177,15 @@ class Publication:
     context_digest: str
     view: str
     calculation_nodes: tuple = ()
+    require_source_for: tuple = ()
 
     def __post_init__(self):
         approved = calculation_lineage.scope(self.calculation_nodes)
         object.__setattr__(self, "calculation_nodes", approved)
+        required = calculation_lineage.source_requirements(self.require_source_for)
+        if not set(required) <= set(approved):
+            raise ValueError("Source requirements must be within the approved calculation scope")
+        object.__setattr__(self, "require_source_for", required)
         if not all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
                    for value in (self.revision, self.context_digest)):
             raise ValueError("publication requires a revision and context digest")
@@ -211,7 +216,9 @@ class Publication:
         if not model.get("business"):
             raise Refused("VIEW_UNKNOWN", "No business views", "Select a business revision", 409)
         rows = list(_rows(model["business"], self.view))
-        lineage = calculation_lineage.project(model, self.view, self.calculation_nodes)
+        lineage = calculation_lineage.project(
+            model, self.view, self.calculation_nodes, require_source_for=self.require_source_for
+        )
         receipt = {
             "format": FORMAT, "revision": self.revision, "context_digest": self.context_digest,
             "view": self.view, "selection_digest": business.digest(rows),
@@ -219,6 +226,11 @@ class Publication:
         if lineage:
             receipt.update(format="sudograph-definition-register/v2",
                            selection_digest=business.digest({"definitions":rows,"lineage":lineage}))
+        if self.require_source_for:
+            # Bind the policy to both outputs without publishing hidden dependency counts.
+            receipt["source_policy_digest"] = business.digest({
+                "mode": "structural", "require_source_for": self.require_source_for,
+            })
         data = [("Publication", "Value"), *receipt.items(), (), *rows]
         if lineage:
             data.extend([(), *_calculation_rows(lineage)])

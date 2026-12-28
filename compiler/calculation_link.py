@@ -14,7 +14,16 @@ from . import business, expr
 from .spec import Spec
 
 
-def dependencies(jobs):
+def _aliases(job, imports, declared):
+    if declared is None:
+        return sorted(imports)
+    aliases = declared.get(job, ())
+    if len(aliases) != len(imports) or set(aliases) != imports.keys():
+        raise ValueError("archive import declarations differ from calculation inputs")
+    return aliases
+
+
+def dependencies(jobs, *, declared=None):
     """Validate references and refuse cycles before compiling any products."""
     for name, job in jobs.items():
         imports = job.get("imports", {})
@@ -48,7 +57,7 @@ def dependencies(jobs):
             active.add(name)
             ordered = []
             imports = jobs[name].get("imports", {})
-            for alias in sorted(imports):
+            for alias in _aliases(name, imports, declared):
                 ref = imports[alias]
                 for dep in visit(ref["job"]):
                     if dep not in ordered:
@@ -62,7 +71,7 @@ def dependencies(jobs):
     return closures
 
 
-def compose(name, jobs, specs, closure):
+def compose(name, jobs, specs, closure, *, declared=None):
     """Keep definitions canonical; expand dependencies only in derived products."""
     if len(closure) == 1:
         return specs[name]
@@ -169,7 +178,7 @@ def compose(name, jobs, specs, closure):
                 node["label"] = job + " · " + node.get("label", key)
             merged.nodes[names[key]] = node
         imports = jobs[job].get("imports", {})
-        for alias in sorted(imports):
+        for alias in _aliases(job, imports, declared):
             ref = imports[alias]
             merged.nodes[names[alias]] = {
                 "label": ref.get("label", alias),

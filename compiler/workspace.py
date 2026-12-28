@@ -15,6 +15,7 @@ import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -33,6 +34,96 @@ _MISSING = object()
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _changed_blocks(saved, packet):
+    """Name only compiler-defined slots. Never echo stored IDs, text or row data."""
+    try:
+        stored = json.loads(saved)
+    except (ValueError, RecursionError):
+        return ["invalid_packet"]
+    blocks = stored.get("blocks") if isinstance(stored, dict) else None
+    if not isinstance(blocks, list):
+        return ["invalid_packet"]
+    expected = packet["blocks"]
+    changed = [
+        block["id"] for i, block in enumerate(expected)
+        if i >= len(blocks) or blocks[i] != block
+    ]
+    if len(blocks) > len(expected):
+        changed.append("extra_blocks")
+    return changed
+
+
+def _field_changes(left, right, allowed):
+    """Compare serialized values (including number types), only naming fixed slots."""
+    return {
+        key if key in allowed else "other"
+        for key in left.keys() | right.keys()
+        if key not in left or key not in right or _json(left[key]) != _json(right[key])
+    }
+
+
+def _model_drift(saved, model):
+    """Summarize a refusal. Never expose job names, view IDs or customer fields."""
+    try:
+        stored = json.loads(saved)
+        if not isinstance(stored, dict):
+            return {"sections": ["invalid"]}
+        sections = _field_changes(stored, model, {
+            "execution", "views", "business", "projection", "source_schema",
+            "calculation_views", "calculation_focus",
+        })
+        report = {"sections": sorted(sections) or ["serialization"]}
+        if "execution" not in sections:
+            return report
+        old, new = stored.get("execution"), model.get("execution")
+        if not all(isinstance(x, dict) and isinstance(x.get("jobs"), dict) for x in (old, new)):
+            return report
+        old, new = old["jobs"], new["jobs"]
+        changed = imported = 0
+        jobs, views = Counter(), Counter()
+        for name in old.keys() | new.keys():
+            if name not in old or name not in new:
+                fields = {"missing" if name not in old else "unexpected"}
+            elif not isinstance(old[name], dict):
+                fields = {"invalid"}
+            else:
+                fields = _field_changes(old[name], new[name], {
+                    "values", "views", "spec_digest", "imports", "bindings",
+                    "checks_passed", "focus",
+                })
+            if not fields:
+                continue
+            changed += 1
+            imported += bool(new.get(name, {}).get("imports"))
+            jobs.update(fields)
+            if "views" in fields:
+                views.update(_view_changes(old[name].get("views"), new[name]["views"]))
+        report.update(
+            jobs_checked=len(new), jobs_changed=changed, changed_with_imports=imported,
+            job_fields=dict(sorted(jobs.items())), view_fields=dict(sorted(views.items())),
+        )
+        return report
+    except (ValueError, RecursionError):
+        return {"sections": ["invalid"]}
+
+
+def _view_changes(stored, expected):
+    """Each changed component counts once per job, even with multiple views."""
+    if not isinstance(stored, dict):
+        return {"invalid"}
+    changes = set()
+    if stored.keys() != expected.keys():
+        changes.add("inventory")
+    for key in stored.keys() & expected.keys():
+        if not isinstance(stored[key], dict):
+            changes.add("invalid")
+            continue
+        changes.update(_field_changes(stored[key], expected[key], {
+            "nodes", "edges", "groups", "checks", "ontology", "basis", "dimensions", "measurement",
+        }))
+    return changes
 
 
 def _dump(value):
@@ -209,7 +300,7 @@ class Workspace:
         return store
 
     @staticmethod
-    def _compile(content, model, registry, settings, *, parent, change=None, archive=None):
+    def _derive(content, model, registry, settings, *, parent, change, archived=False):
         identity = {
             "parent": parent,
             "content": content,
@@ -235,18 +326,19 @@ class Workspace:
                 **({"record_delivery": "live"} if is_live else {}),
             },
         }
-        if change is not None or archive is not None:
+        if change is not None or archived:
             model = json.loads(_json(model))
         packet = Reader(
             model, revision=revision, pointers=settings["pointers"], transport="mcp"
-        ).pack(_archive=archive is not None)
-        if archive is None:
-            html = app.render(model, language=settings["language"])
-        elif calculation_archive.matches(archive, model, packet, settings["language"]):
-            html = archive
-        else:
-            raise Refused("PUBLICATION_DRIFT", "Archived publication differs from its compiler",
-                          "Restore the complete original revision", 409)
+        ).pack(_archive=archived)
+        return revision, model, packet
+
+    @classmethod
+    def _compile(cls, content, model, registry, settings, *, parent, change=None):
+        revision, model, packet = cls._derive(
+            content, model, registry, settings, parent=parent, change=change
+        )
+        html = app.render(model, language=settings["language"])
         return revision, {"model": model, "context": packet, "html": html}
 
     @staticmethod
@@ -298,7 +390,8 @@ class Workspace:
                 "baseline": parse_document(row["content"])["baseline"],
                 "model": row["content"],
                 "preflight": {"operation":"preflight", "inputs":[["request"],
-                              ["revision", "context_digest"]], "optional":["view"],
+                              ["revision", "context_digest"]],
+                              "optional":["view", "require_source_for"],
                               "capabilities":{"operation":"capabilities"}},
                 "write": {
                     "required": ["base_revision", "operation_id", "model"],
@@ -419,6 +512,41 @@ class Workspace:
             cls._history_error()
         return change
 
+    @classmethod
+    def _rebuild(cls, row, compiled, registry, settings, *, change, archived):
+        def derive(model):
+            if archived and "calculation_views" in model:
+                model = {**model, "views": {"|": next(iter(model["calculation_views"].values()))}}
+            return cls._derive(
+                row["content"], model, registry, settings,
+                parent=row["parent"], change=change, archived=archived,
+            )
+
+        current = derive(compiled)
+        if not archived or current[0] == row["id"] or "execution" not in compiled:
+            return current
+
+        # Early readers inserted aliases in the original YAML declaration order.
+        # Rebuild from that document, never the stored product or a permutation
+        # of the output. Only the original revision can select an edition.
+        jobs = compiled["business"]["document"]["calculations"]
+        aliases = {name: tuple(job.get("imports", {})) for name, job in jobs.items()}
+        if all(list(keys) == sorted(keys) for keys in aliases.values()):
+            return current
+        for traversal in (False, True):
+            if traversal and not any(
+                len({ref["job"] for ref in job.get("imports", {}).values()}) > 1
+                for job in jobs.values()
+            ):
+                break
+            with calculation.compilation(
+                _archive_aliases=aliases, _archive_traversal=traversal
+            ):
+                candidate = derive(calculation.attach(compiled))
+                if candidate[0] == row["id"]:
+                    return candidate
+        return current
+
     @calculation.compilation()
     def _replay(self, db, settings, revision):
         chain = {}
@@ -439,7 +567,7 @@ class Workspace:
             chain[target] = link["parent"]
             target = link["parent"]
         previous, seen = {}, set()
-        for identity in reversed(chain):
+        for index, identity in enumerate(reversed(chain), start=1):
             row = self._row(db, identity)
             change = self._change(db, row, seen)
             archived = calculation_archive.recognizes(row["html"])
@@ -453,35 +581,48 @@ class Workspace:
             )
             if archived:
                 registry.pop("lineage", None)
-                if "calculation_views" in model:
-                    model["views"] = {"|": next(iter(model["calculation_views"].values()))}
-            actual, products = self._compile(
-                row["content"],
-                model,
-                registry,
-                settings,
-                parent=row["parent"],
-                change=change,
-                archive=row["html"] if archived else None,
+            actual, model, packet = self._rebuild(
+                row, model, registry, settings, change=change, archived=archived
             )
-            if (
-                actual != identity
-                or _json(registry) != row["registry"]
-                or _json(products["model"]) != row["model"]
-                or _json(products["context"]) != row["context"]
-                or products["html"] != row["html"]
-            ):
+            language = settings["language"]
+            html_matches = (
+                calculation_archive.matches(row["html"], model, packet, language)
+                if archived else app.render(model, language=language) == row["html"]
+            )
+            checks = {
+                "revision": actual == identity,
+                "registry": _json(registry) == row["registry"],
+                "model": _json(model) == row["model"],
+                "context": _json(packet) == row["context"],
+                "html": html_matches,
+            }
+            if not all(checks.values()):
+                mismatches = [name for name, ok in checks.items() if not ok]
+                recovery = {
+                    "action": "Restore the original source, compiler and products before export",
+                    "revision_index": index,
+                    "revision_count": len(chain),
+                    "mismatches": mismatches,
+                }
+                if not checks["model"]:
+                    recovery["model_drift"] = _model_drift(row["model"], model)
+                if not checks["context"]:
+                    recovery["context_blocks"] = _changed_blocks(row["context"], packet)
                 raise Refused(
                     "PUBLICATION_DRIFT",
-                    "Stored publication differs from the checked revision",
-                    "Restore the original source, compiler and products before publishing",
+                    f"Stored publication differs at revision {index}/{len(chain)} "
+                    f"({', '.join(mismatches)})",
+                    recovery,
                     409,
                 )
             previous = json.loads(row["registry"])
             if archived and model.get("business"):
                 previous["lineage"] = sorted(calculation_lineage.obligations(model["business"]))
             seen.add(identity)
-        return {**products, "language": settings["language"], "revisions_checked": len(seen)}
+        return {
+            "model": model, "context": packet, "html": row["html"],
+            "language": language, "revisions_checked": len(seen),
+        }
 
     def checked_products(self, *, revision, context_digest):
         """Rebuild every committed ancestor in one consistent database snapshot."""
@@ -628,11 +769,18 @@ class Workspace:
             "snapshot_complete": bool(settings["baseline"]["source_schema"].get("record_complete")),
             "calculation_write_requires": ["intent", "input_refs"],
             "publication": {"operator_scope":"calculation_nodes", "named_bases":False,
+                            "require_source_for":"selected roots with a structural source path",
                             "supports_workbook_formulas":False},
         }
 
-    def preflight(self, *, request=None, actor=None, revision=None, context_digest=None, view=None):
+    def preflight(
+        self, *, request=None, actor=None, revision=None, context_digest=None, view=None,
+        require_source_for=(),
+    ):
         """Preview an edit without persisting it or verify an immutable publication input."""
+        required = calculation_lineage.source_requirements(require_source_for)
+        if required and view is None:
+            raise Refused("VIEW_UNKNOWN", "Source checks need a view", "Use business:<name>")
         if request is not None and revision is None and context_digest is None:
             products = self._edit(request, actor=actor, preview=True)
         elif request is None and revision and context_digest:
@@ -659,9 +807,9 @@ class Workspace:
                 raise Refused(
                     "VIEW_UNKNOWN", "Expected a named business view", "Use business:<name>"
                 )
-            result["calculation_nodes"] = calculation_lineage.inventory(
-                products["model"]["business"], view
-            )
+            result.update(calculation_lineage.preflight(
+                products["model"]["business"], view, required
+            ))
         return result
 
     def apply(self, request, *, actor):
@@ -842,7 +990,7 @@ def main():
             elif operation == "capabilities" and set(request) == {"operation"}:
                 result = store.capabilities()
             elif operation == "preflight" and set(request) <= {
-                "operation", "request", "revision", "context_digest", "view"
+                "operation", "request", "revision", "context_digest", "view", "require_source_for"
             }:
                 result = store.preflight(actor=args.actor, **{
                     k:v for k,v in request.items() if k != "operation"

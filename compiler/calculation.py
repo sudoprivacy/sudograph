@@ -80,9 +80,11 @@ _products = ContextVar("calculation_products", default=None)
 
 
 @contextmanager
-def compilation():
+def compilation(*, _archive_aliases=None, _archive_traversal=False):
     """Share one rebuild across validators, never across workspaces or requests."""
-    token = _products.set({})
+    # A declaration-ordered edition owns a private cache: mapping digests
+    # alone cannot distinguish its historical order from canonical order.
+    token = _products.set(({}, _archive_aliases, _archive_traversal))
     try:
         yield
     finally:
@@ -96,10 +98,12 @@ def compile_jobs(jobs, source_model):
     try:
         if local is None:
             return _compile_jobs(jobs, source_model)
+        local, aliases, traversal = local
         key = business.digest([jobs, source_model])
         if key not in local:
             local.clear()
-            local[key] = json.dumps(_compile_jobs(jobs, source_model), allow_nan=False)
+            product = _compile_jobs(jobs, source_model, aliases=aliases, traversal=traversal)
+            local[key] = json.dumps(product, allow_nan=False)
         return json.loads(local[key])
     except (
         TypeError,
@@ -112,7 +116,7 @@ def compile_jobs(jobs, source_model):
         raise ValueError("invalid calculation input or failed expression") from exc
 
 
-def _compile_jobs(jobs, source_model):
+def _compile_jobs(jobs, source_model, *, aliases=None, traversal=False):
     # A source-only reader avoids recursion through business-product validation.
     from .calculation_link import compose, dependencies  # noqa: PLC0415
     from .context import Reader  # noqa: PLC0415
@@ -128,7 +132,7 @@ def _compile_jobs(jobs, source_model):
             raise ValueError("calculation names cannot contain view separators")
         business.mapping(job, {"spec", "bindings", "focus", "imports"}, {"spec", "bindings"}, name)
         business.mapping(job["spec"], SPEC_FIELDS, {"ontology", "types", "nodes"}, name + ".spec")
-    closures = dependencies(jobs)
+    closures = dependencies(jobs, declared=aliases if traversal else None)
     for name, job in sorted(jobs.items()):
         config = json.loads(json.dumps(job["spec"], sort_keys=True))
         business.mapping(config, SPEC_FIELDS, {"ontology", "types", "nodes"}, name + ".spec")
@@ -194,7 +198,7 @@ def _compile_jobs(jobs, source_model):
             },
         )
     for name, job in sorted(jobs.items()):
-        compiled_spec = compose(name, jobs, specs, closures[name])
+        compiled_spec = compose(name, jobs, specs, closures[name], declared=aliases)
         problems = check(compiled_spec)
         if problems:
             raise ValueError("calculation spec refused: " + "; ".join(problems))

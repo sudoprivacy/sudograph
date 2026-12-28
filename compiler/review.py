@@ -140,7 +140,8 @@ class ReviewGateway:
         except (KeyError, TypeError, ValueError) as error:
             # Only these fixed messages have no user or source data of their own.
             if isinstance(error, Refused) and error.code in {
-                "CALCULATION_SCOPE", "BASIS_REQUIRED", "PUBLICATION_HISTORY", "CALCULATION_VALUE",
+                "SOURCE_REQUIRED", "CALCULATION_SCOPE", "BASIS_REQUIRED",
+                "PUBLICATION_HISTORY", "CALCULATION_VALUE",
             }:
                 raise
             # The source compiler can name private fields in its diagnostics.

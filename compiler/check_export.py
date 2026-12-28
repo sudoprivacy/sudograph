@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from . import app, html_export
+from .model_contract import Refused
 from .publication import Publication
 from .workspace import Workspace
 
@@ -18,13 +19,17 @@ def _verify(args):
         store = Workspace(args.workspace)
         if not args.revision or not args.context_digest:
             raise ValueError("supply the original --revision and --context-digest")
-        if args.view is not None or args.sheet is not None or args.calculation_nodes is not None:
+        if any(v is not None for v in (
+            args.view, args.sheet, args.calculation_nodes, args.require_source_for,
+        )):
             if not args.view or not args.sheet:
                 raise ValueError("a definition register requires both --view and --sheet")
             scope = (json.loads(Path(args.calculation_nodes).read_text(encoding="utf8"))
                      if args.calculation_nodes is not None else [])
+            required = (json.loads(Path(args.require_source_for).read_text(encoding="utf8"))
+                        if args.require_source_for is not None else ())
             target = Publication(args.workspace, args.revision, args.context_digest, args.view,
-                                 calculation_nodes=scope)
+                                 calculation_nodes=scope, require_source_for=required)
             return target.verify(
                 store, html=Path(args.artifact).read_bytes(), sheet=Path(args.sheet).read_bytes(),
             )
@@ -33,7 +38,7 @@ def _verify(args):
         )
 
     if any(v is not None for v in (args.revision, args.context_digest, args.view, args.sheet,
-                                  args.calculation_nodes)):
+                                  args.calculation_nodes, args.require_source_for)):
         raise ValueError("publication parameters require --workspace")
     saved = html_export.model(args.artifact)
     checked = json.loads(Path(args.model).read_text(encoding="utf8")) if args.model else saved
@@ -55,6 +60,7 @@ def main(argv=None):
     parser.add_argument("--view", help="business:<compiled view key>")
     parser.add_argument("--sheet", help="paired Excel XML spreadsheet")
     parser.add_argument("--calculation-nodes", help="Operator-approved job/node pairs in JSON")
+    parser.add_argument("--require-source-for", help="JSON roots requiring a source path")
     args = parser.parse_args(argv)
     try:
         result = _verify(args)
@@ -66,6 +72,8 @@ def main(argv=None):
         return 0
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
         print(f"Export refused: {exc}", file=sys.stderr)
+        if isinstance(exc, Refused) and exc.code == "PUBLICATION_DRIFT":
+            print(json.dumps(exc.recovery, sort_keys=True), file=sys.stderr)
         return 2
 
 
