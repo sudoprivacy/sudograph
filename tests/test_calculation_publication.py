@@ -13,7 +13,7 @@ import yaml
 from jsonschema import Draft202012Validator
 from playwright.sync_api import expect, sync_playwright
 
-from compiler import app, check_export
+from compiler import app, calculation_archive, check_export
 from compiler.context import Reader
 from compiler.gateway import Denied, FileCapabilities
 from compiler.model_contract import Refused
@@ -464,8 +464,8 @@ def test_source_archive_requires_the_whole_historical_packet_and_reader(tmp_path
     store, doc = example(tmp_path)
     pin = store.head()
     native = store.read(product="context")
-    # A source-only renderer consumed the canonical stored model and the first
-    # calculation-aware prompt before there was a dedicated calculation UI.
+    # Model one archive edition using the stock UI as a stand-in for the
+    # historical static assets. Pin the template and catalogue independently.
     model = store.read(product="model")
     pack = Reader.pack
     with monkeypatch.context() as patch:
@@ -486,6 +486,19 @@ def test_source_archive_requires_the_whole_historical_packet_and_reader(tmp_path
             db.commit()
 
     save(packet, html)
+    with pytest.raises(Refused):
+        store.checked_products(**pin)
+    _, _, payload = html.partition("const BUNDLE = ")
+    bundle, end = json.JSONDecoder().raw_decode(payload)
+    tail = payload[end:]
+    key = len(tail), sha256(tail.encode()).hexdigest()
+    ui = bundle["ui"]
+    assets = {k: ui[k] for k in ("catalogs", "reader_policy", "subgraph_contract")}
+    digest = sha256(json.dumps(assets, ensure_ascii=False).encode()).hexdigest()
+    monkeypatch.setitem(calculation_archive._RENDERERS, key, "0" * 64)
+    with pytest.raises(Refused):
+        store.checked_products(**pin)
+    monkeypatch.setitem(calculation_archive._RENDERERS, key, digest)
     before = sha256(store.path.read_bytes()).digest()
     products = store.checked_products(**pin)
     assert products["context"] == packet and products["html"] == html
@@ -507,3 +520,113 @@ def test_source_archive_requires_the_whole_historical_packet_and_reader(tmp_path
             store.preflight(**store.head())
         assert caught.value.code == "PUBLICATION_DRIFT"
         assert caught.value.recovery["revision_index"] == 1
+
+
+def test_source_coverage_separates_reachable_bindings_and_constant_leaves(tmp_path):
+    store, doc = example(tmp_path)
+    nodes = doc["calculations"]["plan"]["spec"]["nodes"]
+    nodes.update({
+        "scale": {"op": "100", "conversion": "units per whole"},
+        "estimate": {"op": "increment * scale"},
+    })
+    root = {"job": "plan", "node": "net"}
+    estimate = {"job": "plan", "node": "estimate"}
+    next(iter(doc["definitions"].values()))["calculation_refs"].append(estimate)
+    request = edit(store, doc)
+    base = store.head()
+    preview = store.preflight(request=request, actor="author", view="business:public")
+    report = preview["source_coverage"]
+    assert report["mode"] == "structural"
+    assert report["totals"]["nodes"] == 5
+    assert report["totals"]["source_edges"] == 2  # row set and field
+    assert report["totals"]["leaf_counts"] == {"cited_literal": 1, "conversion": 1}
+    assert report["unbound_leaves"] == [
+        {"job": "plan", "node": "increment", "kind": "cited_literal"},
+        {"job": "plan", "node": "scale", "kind": "conversion"},
+    ]
+    linked = next(r for r in report["roots"] if r["node"] == "net")
+    assert linked["source_reachable"] and linked["source_edges"] == 2
+    assert linked["leaf_counts"] == {"cited_literal": 1}
+    constant = next(r for r in report["roots"] if r["node"] == "estimate")
+    assert not constant["source_reachable"] and constant["source_edges"] == 0
+    assert constant["leaf_counts"] == report["totals"]["leaf_counts"]
+    assert "private" not in json.dumps(report)
+    with pytest.raises(Refused) as missing:
+        store.preflight(request=request, actor="author", view="business:public",
+                        require_source_for=[root, estimate])
+    assert missing.value.code == "SOURCE_REQUIRED"
+    assert store.head() == base
+    store.apply(request, actor="author")
+    pin = store.head()
+    assert store.preflight(
+        **pin, view="business:public", require_source_for=[root]
+    )["source_coverage"] == report
+    args = dict(workspace="main", **pin, view="business:public", calculation_nodes=[root, estimate])
+    with pytest.raises(Refused) as missing:
+        Publication(**args, require_source_for=[estimate]).render(store)
+    assert missing.value.code == "SOURCE_REQUIRED"
+    assert "estimate" not in str(missing.value)
+    with pytest.raises(Refused):
+        store.preflight(**pin, require_source_for=[root])
+    with pytest.raises(Refused):
+        store.preflight(**pin, view="business:public",
+                        require_source_for=[{"job": "detail", "node": "total"}])
+    # The required source path can be behind a restricted boundary. Its
+    # presence does not grant export of a single extra node or field.
+    strict = Publication(**args, require_source_for=[root])
+    pair = strict.render(store)
+    assert "source_policy_digest" in pair["receipt"]
+    assert len(pair["receipt"]["lineage"]["nodes"]) == 2
+    for text in ("increment", "cited_literal", "conversion", "source_edges", "Subtotal"):
+        assert text not in json.dumps(pair)
+    regular = Publication(**args).render(store)
+    assert "source_policy_digest" not in regular["receipt"]
+    with pytest.raises(Refused, match="differs"):
+        strict.verify(store, html=regular["html"].encode(), sheet=regular["sheet"].encode())
+    for field, value in (("html", pair["html"]), ("sheet", pair["sheet"])):
+        (tmp_path / field).write_bytes(value.encode())
+    (tmp_path / "scope").write_text(json.dumps([root, estimate]))
+    (tmp_path / "required").write_text(json.dumps([root]))
+    command = [
+        str(tmp_path / "html"), "--sheet", str(tmp_path / "sheet"), "--workspace", str(store.path),
+        "--view", "business:public", "--revision", pin["revision"], "--context-digest",
+        pin["context_digest"], "--calculation-nodes", str(tmp_path / "scope"),
+    ]
+    assert check_export.main(command) == 2
+    assert check_export.main([*command, "--require-source-for", str(tmp_path / "required")]) == 0
+
+
+def test_unrelated_bindings_and_notes_do_not_establish_a_source(tmp_path):
+    store, doc = example(tmp_path)
+    doc["calculations"]["plan"]["spec"]["nodes"]["net"]["op"] = "increment + increment"
+    store.apply(edit(store, doc), actor="a")
+    pin = store.head()
+    root = {"job": "plan", "node": "net"}
+    report = store.preflight(**pin, view="business:public")["source_coverage"]
+    assert report["totals"] == {"nodes": 2, "source_edges": 0, "leaf_counts": {"cited_literal": 1}}
+    assert not report["roots"][0]["source_reachable"]
+    with pytest.raises(Refused) as caught:
+        store.preflight(**pin, view="business:public", require_source_for=[root])
+    assert caught.value.code == "SOURCE_REQUIRED"
+    for scope in (None, True, [], [root, root], [{**root, "verified": True}], "*"):
+        with pytest.raises(ValueError):
+            Publication("main", **pin, view="business:public", calculation_nodes=[root],
+                        require_source_for=scope)
+
+    policy = tmp_path / "grants.json"
+    policy.write_text(json.dumps({"credentials": [{
+        "sha256": sha256(b"reader").hexdigest(), "subject": "reader",
+        "grants": {"checked": ["export"]},
+    }]}))
+    config = dict(workspace="main", **pin, view="business:public", calculation_nodes=[root],
+                  require_source_for=[root])
+    gateway = ReviewGateway(
+        {"main": store}, FileCapabilities(policy), publications={"checked": config}
+    )
+    config["require_source_for"].clear()
+    with pytest.raises(Refused) as failure:
+        gateway.execute("reader", "checked", "publication")
+    assert failure.value.code == "SOURCE_REQUIRED"
+    with pytest.raises(Refused) as override:
+        gateway.execute("reader", "checked", "publication", require_source_for=[])
+    assert override.value.code == "READ_CONTRACT"

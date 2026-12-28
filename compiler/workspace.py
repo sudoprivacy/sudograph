@@ -318,7 +318,8 @@ class Workspace:
                 "baseline": parse_document(row["content"])["baseline"],
                 "model": row["content"],
                 "preflight": {"operation":"preflight", "inputs":[["request"],
-                              ["revision", "context_digest"]], "optional":["view"],
+                              ["revision", "context_digest"]],
+                              "optional":["view", "require_source_for"],
                               "capabilities":{"operation":"capabilities"}},
                 "write": {
                     "required": ["base_revision", "operation_id", "model"],
@@ -484,21 +485,6 @@ class Workspace:
                 calculation_archive.matches(row["html"], model, packet, language)
                 if archived else app.render(model, language=language) == row["html"]
             )
-            if (
-                row["parent"] is None and not archived and "business" not in model
-                and not html_matches and _json(packet) != row["context"]
-            ):
-                # The source-only UI predates the dedicated calculation renderer.
-                # Accept one complete historical pair, never fields from two editions.
-                canonical = json.loads(_json(model))
-                legacy = Reader(
-                    canonical, revision=actual, pointers=settings["pointers"], transport="mcp"
-                ).pack(_archive=True)
-                if _json(legacy) == row["context"] and calculation_archive.matches(
-                    row["html"], canonical, legacy, language, source_root=True
-                ):
-                    model, packet = canonical, legacy
-                    html_matches = True
             checks = {
                 "revision": actual == identity,
                 "registry": _json(registry) == row["registry"],
@@ -677,11 +663,18 @@ class Workspace:
             "snapshot_complete": bool(settings["baseline"]["source_schema"].get("record_complete")),
             "calculation_write_requires": ["intent", "input_refs"],
             "publication": {"operator_scope":"calculation_nodes", "named_bases":False,
+                            "require_source_for":"selected roots with a structural source path",
                             "supports_workbook_formulas":False},
         }
 
-    def preflight(self, *, request=None, actor=None, revision=None, context_digest=None, view=None):
+    def preflight(
+        self, *, request=None, actor=None, revision=None, context_digest=None, view=None,
+        require_source_for=(),
+    ):
         """Preview an edit without persisting it or verify an immutable publication input."""
+        required = calculation_lineage.source_requirements(require_source_for)
+        if required and view is None:
+            raise Refused("VIEW_UNKNOWN", "Source checks need a view", "Use business:<name>")
         if request is not None and revision is None and context_digest is None:
             products = self._edit(request, actor=actor, preview=True)
         elif request is None and revision and context_digest:
@@ -708,9 +701,9 @@ class Workspace:
                 raise Refused(
                     "VIEW_UNKNOWN", "Expected a named business view", "Use business:<name>"
                 )
-            result["calculation_nodes"] = calculation_lineage.inventory(
-                products["model"]["business"], view
-            )
+            result.update(calculation_lineage.preflight(
+                products["model"]["business"], view, required
+            ))
         return result
 
     def apply(self, request, *, actor):
@@ -891,7 +884,7 @@ def main():
             elif operation == "capabilities" and set(request) == {"operation"}:
                 result = store.capabilities()
             elif operation == "preflight" and set(request) <= {
-                "operation", "request", "revision", "context_digest", "view"
+                "operation", "request", "revision", "context_digest", "view", "require_source_for"
             }:
                 result = store.preflight(actor=args.actor, **{
                     k:v for k,v in request.items() if k != "operation"

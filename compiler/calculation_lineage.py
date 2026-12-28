@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 from . import business, expr
 from .dependencies import vertices
 from .model_contract import Refused
@@ -152,14 +154,101 @@ def inventory(overlay, view):
     return [{"job": j, "node": n} for j, n in sorted(selection(overlay, view)[1])]
 
 
-def project(model, view, allowed):
+def source_requirements(refs):
+    """An omitted policy is optional. An empty configured JSON policy is an error."""
+    if isinstance(refs, list) and not refs:
+        raise ValueError("Supply at least one required source root or omit require_source_for")
+    return scope(refs)
+
+
+def _reachable(edges, root):
+    pending, seen = [root], set()
+    while pending:
+        key = pending.pop()
+        if key not in seen:
+            seen.add(key)
+            pending.extend(edge[1:] for edge in edges[key] if edge[0] == "node")
+    return seen
+
+
+def _source_links(edges, key):
+    return sum(item[0] == "source" for item in edges[key])
+
+
+def _check_required(roots, edges, required):
+    selected = {ref for refs in roots.values() for ref in refs}
+    if not set(required) <= selected:
+        raise Refused(
+            "CALCULATION_SCOPE",
+            "Source requirements must name selected calculation roots",
+            "Select exact job/node pairs from source_coverage.roots",
+            409,
+        )
+    for root in required:
+        if not any(_source_links(edges, k) for k in _reachable(edges, root)):
+            raise Refused(
+                "SOURCE_REQUIRED",
+                "A required calculation has no path to a registered source",
+                "Inspect preflight source coverage and bind the original inputs. "
+                "A note on a constant does not supply a source path.",
+                409,
+            )
+    return selected
+
+
+def _leaf_kind(config):
+    if config.get("conversion"):
+        return "conversion"
+    if "op" in config and isinstance(expr.parse(config["op"]), expr.Lit):
+        return "cited_literal" if config.get("because") else "literal"
+    return "expression"
+
+
+def preflight(overlay, view, required):
+    """Private structural coverage. This does not establish runtime row contribution."""
+    roots, edges = selection(overlay, view)
+    selected = _check_required(roots, edges, required)
+    jobs = overlay["document"].get("calculations", {})
+    leaves = {
+        (job, node): _leaf_kind(jobs[job]["spec"]["nodes"][node])
+        for (job, node), inputs in edges.items() if not inputs
+    }
+
+    def counts(keys):
+        return {
+            "nodes": len(keys),
+            "source_edges": sum(_source_links(edges, k) for k in keys),
+            "leaf_counts": dict(sorted(Counter(leaves[k] for k in keys if k in leaves).items())),
+        }
+
+    summaries = []
+    for root in sorted(selected):
+        totals = counts(_reachable(edges, root))
+        summaries.append({
+            "job": root[0], "node": root[1], **totals,
+            "source_reachable": bool(totals["source_edges"]),
+        })
+    return {
+        "calculation_nodes": [{"job": j, "node": n} for j, n in sorted(edges)],
+        "source_coverage": {
+            "mode": "structural",
+            "roots": summaries,
+            "totals": counts(edges),
+            "unbound_leaves": [
+                {"job": j, "node": n, "kind": leaves[j, n]} for j, n in sorted(leaves)
+            ],
+        },
+    }
+
+
+def project(model, view, allowed, *, require_source_for=()):
     """Project explicit approved results, stopping at each restricted boundary."""
     overlay = model["business"]
     roots, edges = selection(overlay, view)
+    required = _check_required(roots, edges, require_source_for)
     if not roots and not allowed:
         return None
     visible = set(allowed)
-    required = {item for refs in roots.values() for item in refs}
     if not required <= visible <= edges.keys():
         raise Refused(
             "CALCULATION_SCOPE",
