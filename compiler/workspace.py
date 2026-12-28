@@ -20,10 +20,11 @@ from pathlib import Path
 
 import yaml
 
-from . import app, business, html_export
+from . import app, business, calculation, calculation_archive, calculation_lineage, html_export
+from . import change as change_mod
 from .business_contract import document_schema
 from .context import Reader, registered_pointers
-from .model_contract import SOURCE_REQUEST, Refused, compile_model, parse_document
+from .model_contract import MAX_MODEL_BYTES, SOURCE_REQUEST, Refused, compile_model, parse_document
 from .source_records import SourceRecords
 
 FORMAT = "sudograph-workspace/v1"
@@ -208,7 +209,7 @@ class Workspace:
         return store
 
     @staticmethod
-    def _compile(content, model, registry, settings, *, parent):
+    def _compile(content, model, registry, settings, *, parent, change=None, archive=None):
         identity = {
             "parent": parent,
             "content": content,
@@ -221,6 +222,8 @@ class Workspace:
         is_live = bool(settings.get("record_sources"))
         if is_live:
             identity["record_delivery"] = "live"
+        if change is not None:
+            identity["change"] = change
         revision = business.digest(identity)
         model = {
             **model,
@@ -232,10 +235,18 @@ class Workspace:
                 **({"record_delivery": "live"} if is_live else {}),
             },
         }
+        if change is not None or archive is not None:
+            model = json.loads(_json(model))
         packet = Reader(
             model, revision=revision, pointers=settings["pointers"], transport="mcp"
-        ).pack()
-        html = app.render(model, language=settings["language"])
+        ).pack(_archive=archive is not None)
+        if archive is None:
+            html = app.render(model, language=settings["language"])
+        elif calculation_archive.matches(archive, model, packet, settings["language"]):
+            html = archive
+        else:
+            raise Refused("PUBLICATION_DRIFT", "Archived publication differs from its compiler",
+                          "Restore the complete original revision", 409)
         return revision, {"model": model, "context": packet, "html": html}
 
     @staticmethod
@@ -286,9 +297,14 @@ class Workspace:
                 "namespace": settings["namespace"],
                 "baseline": parse_document(row["content"])["baseline"],
                 "model": row["content"],
+                "preflight": {"operation":"preflight", "inputs":[["request"],
+                              ["revision", "context_digest"]], "optional":["view"],
+                              "capabilities":{"operation":"capabilities"}},
                 "write": {
                     "required": ["base_revision", "operation_id", "model"],
                     "accepted_format": business.FORMAT,
+                    "max_model_utf8_bytes": MAX_MODEL_BYTES,
+                    "calculation_change": change_mod.schema(),
                     "document_schema": document_schema(
                         settings["namespace"], parse_document(row["content"])["baseline"]
                     ),
@@ -330,43 +346,165 @@ class Workspace:
                 json.loads(row["source_registration"]) if row["source_registration"] else None
             )}
 
+    @staticmethod
+    def _history_error():
+        raise Refused(
+            "PUBLICATION_HISTORY",
+            "Incomplete or inconsistent publication history",
+            "Restore the original operation receipts, changes and parent revisions",
+            409,
+        )
+
+    @classmethod
+    def _change(cls, db, row, ancestors):
+        records = db.execute(
+            "SELECT * FROM operations WHERE json_extract(receipt, '$.revision') = ?", (row["id"],)
+        ).fetchmany(2)
+        if row["parent"] is None:
+            if records:
+                cls._history_error()
+            return None
+        if len(records) != 1:
+            cls._history_error()
+        operation = records[0]
+        receipt = json.loads(operation["receipt"])
+        base = receipt.get("base_revision")
+        if not isinstance(base, str) or base not in ancestors:
+            cls._history_error()
+        merged = base != row["parent"]
+        expected = {
+            "format": FORMAT,
+            "operation_id": operation["id"],
+            "revision": row["id"],
+            "base_revision": base,
+            "parent_revision": row["parent"],
+            "merged": merged,
+            "context_digest": json.loads(row["context"])["context_digest"],
+        }
+        request = {"base_revision": base, "operation_id": operation["id"], "model": row["content"]}
+        change = None
+        if {"intent", "input_refs", "actor"} & receipt.keys():
+            trace = {k: receipt.get(k) for k in ("intent", "input_refs")}
+            change_mod.validate_input(trace)
+            request.update(trace)
+            expected.update(trace, actor=row["actor"])
+            change = dict(
+                trace, actor=row["actor"], base_revision=base, operation_id=operation["id"]
+            )
+        if _json(receipt) != _json(expected):
+            cls._history_error()
+        # A merged operation was submitted against an older base. Its request
+        # digest covers the original branch, not the merged document.
+        if merged:
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='merge_inputs'"
+            ).fetchone()
+            branch = (
+                has_table
+                and db.execute(
+                    "SELECT content FROM merge_inputs WHERE operation_id=?", (operation["id"],)
+                ).fetchone()
+            )
+            if not branch:
+                cls._history_error()
+            request["model"] = branch["content"]
+            inputs = [
+                db.execute("SELECT content FROM revisions WHERE id=?", (key,)).fetchone()[0]
+                for key in (base, row["parent"])
+            ]
+            merged_doc = merge_documents(*map(parse_document, [*inputs, request["model"]]))
+            if _dump(merged_doc) != row["content"]:
+                cls._history_error()
+        if business.digest({"request": request, "actor": row["actor"]}) != operation["digest"]:
+            cls._history_error()
+        return change
+
+    @calculation.compilation()
+    def _replay(self, db, settings, revision):
+        chain = {}
+        target = revision
+        while target is not None:
+            if target in chain:
+                self._history_error()
+            link = db.execute("SELECT parent FROM revisions WHERE id=?", (target,)).fetchone()
+            if not link:
+                if not chain:
+                    raise Refused(
+                        "REVISION_UNKNOWN",
+                        "Unknown publication revision",
+                        "Read the original model pointer",
+                        409,
+                    )
+                self._history_error()
+            chain[target] = link["parent"]
+            target = link["parent"]
+        previous, seen = {}, set()
+        for identity in reversed(chain):
+            row = self._row(db, identity)
+            change = self._change(db, row, seen)
+            archived = calculation_archive.recognizes(row["html"])
+            inputs = {k: change[k] for k in ("intent", "input_refs")} if change else None
+            model, registry = compile_model(
+                row["content"],
+                settings["baseline"],
+                previous,
+                namespace=settings["namespace"],
+                change=inputs,
+            )
+            if archived:
+                registry.pop("lineage", None)
+                if "calculation_views" in model:
+                    model["views"] = {"|": next(iter(model["calculation_views"].values()))}
+            actual, products = self._compile(
+                row["content"],
+                model,
+                registry,
+                settings,
+                parent=row["parent"],
+                change=change,
+                archive=row["html"] if archived else None,
+            )
+            if (
+                actual != identity
+                or _json(registry) != row["registry"]
+                or _json(products["model"]) != row["model"]
+                or _json(products["context"]) != row["context"]
+                or products["html"] != row["html"]
+            ):
+                raise Refused(
+                    "PUBLICATION_DRIFT",
+                    "Stored publication differs from the checked revision",
+                    "Restore the original source, compiler and products before publishing",
+                    409,
+                )
+            previous = json.loads(row["registry"])
+            if archived and model.get("business"):
+                previous["lineage"] = sorted(calculation_lineage.obligations(model["business"]))
+            seen.add(identity)
+        return {**products, "language": settings["language"], "revisions_checked": len(seen)}
+
     def checked_products(self, *, revision, context_digest):
-        """Replay an exact commit against its registered baseline before publication."""
+        """Rebuild every committed ancestor in one consistent database snapshot."""
         if not all(isinstance(value, str) and value for value in (revision, context_digest)):
             raise Refused(
-                "PUBLICATION_PIN", "An explicit revision and context digest are required",
+                "PUBLICATION_PIN",
+                "An explicit revision and context digest are required",
                 "Use the original review pointer",
             )
         with self._db() as db:
             db.execute("BEGIN")
-            row = self._row(db, revision)
             settings = json.loads(
                 db.execute("SELECT payload FROM settings WHERE id=1").fetchone()[0]
             )
-            parent = row["parent"]
-            previous = json.loads(self._row(db, parent)["registry"]) if parent else None
-
-        model, registry = compile_model(
-            row["content"], settings["baseline"], previous, namespace=settings["namespace"]
-        )
-        actual, products = self._compile(row["content"], model, registry, settings, parent=parent)
-        if (
-            actual != revision
-            or _json(registry) != row["registry"]
-            or _json(products["model"]) != row["model"]
-            or _json(products["context"]) != row["context"]
-            or products["html"] != row["html"]
-        ):
-            raise Refused(
-                "PUBLICATION_DRIFT", "Stored publication differs from the checked revision",
-                "Restore the original source, compiler and products before publishing", 409,
-            )
+            products = self._replay(db, settings, revision)
         if products["context"]["context_digest"] != context_digest:
             raise Refused(
-                "CONTEXT_STALE", "Context digest does not match this revision",
-                "Use the original review pointer", 409,
+                "CONTEXT_STALE",
+                "Context digest does not match this revision",
+                "Use the original review pointer",
+                409,
             )
-        return {**products, "language": settings["language"]}
+        return products
 
     def verify_export(self, path, *, revision, context_digest):
         """Check native or packed HTML without trusting the artifact to select the model."""
@@ -403,12 +541,24 @@ class Workspace:
             "model",
             "content",
             "registry",
+            "change",
         }:
             raise Refused(
                 "PRODUCT_UNKNOWN", "Unknown model product", "Use context, html, model or content"
             )
         with self._db() as db:
             row = self._row(db, revision)
+            if product == "change":
+                if row["parent"] is None:
+                    return {"status":"registration", "revision":row["id"]}
+                saved = db.execute(
+                    "SELECT receipt FROM operations WHERE json_extract(receipt, '$.revision')=?",
+                    (row["id"],),
+                ).fetchmany(2)
+                if len(saved) != 1:
+                    self._history_error()
+                receipt = json.loads(saved[0][0])
+                return {**receipt, "status":"recorded" if "intent" in receipt else "unrecorded"}
             return row[product] if product in {"html", "content"} else json.loads(row[product])
 
     def context_read(self, request):
@@ -463,18 +613,73 @@ class Workspace:
             **{k: v for k, v in request.items() if k not in {"id", "revision", "context_digest"}},
         )
 
+    def capabilities(self):
+        with self._db() as db:
+            settings = json.loads(
+                db.execute("SELECT payload FROM settings WHERE id=1").fetchone()[0]
+            )
+        return {
+            "max_model_utf8_bytes": MAX_MODEL_BYTES,
+            "business": business.FORMAT,
+            "calculation": calculation.FORMAT,
+            "change": change_mod.FORMAT,
+            "lineage": calculation_lineage.FORMAT,
+            "replay": "root-to-revision",
+            "snapshot_complete": bool(settings["baseline"]["source_schema"].get("record_complete")),
+            "calculation_write_requires": ["intent", "input_refs"],
+            "publication": {"operator_scope":"calculation_nodes", "named_bases":False,
+                            "supports_workbook_formulas":False},
+        }
+
+    def preflight(self, *, request=None, actor=None, revision=None, context_digest=None, view=None):
+        """Preview an edit without persisting it or verify an immutable publication input."""
+        if request is not None and revision is None and context_digest is None:
+            products = self._edit(request, actor=actor, preview=True)
+        elif request is None and revision and context_digest:
+            products = self.checked_products(revision=revision, context_digest=context_digest)
+            products["model_utf8_bytes"] = len(
+                self.read(revision=revision, product="content").encode()
+            )
+        else:
+            raise Refused(
+                "PREFLIGHT_INPUT",
+                "Choose one edit or a pinned revision",
+                "Supply request or revision and context_digest",
+            )
+        packet = products["context"]
+        result = {
+            **self.capabilities(),
+            "revision": packet["revision"],
+            "context_digest": packet["context_digest"],
+            "model_utf8_bytes": products["model_utf8_bytes"],
+            "revisions_checked": products["revisions_checked"],
+        }
+        if view is not None:
+            if not isinstance(view, str) or not products["model"].get("business"):
+                raise Refused(
+                    "VIEW_UNKNOWN", "Expected a named business view", "Use business:<name>"
+                )
+            result["calculation_nodes"] = calculation_lineage.inventory(
+                products["model"]["business"], view
+            )
+        return result
+
     def apply(self, request, *, actor):
+        return self._edit(request, actor=actor, preview=False)
+
+    @calculation.compilation()
+    def _edit(self, request, *, actor, preview):
         """Host-authorized edit. No paths, compiler code or generated products accepted."""
         if not isinstance(actor, str) or not actor.strip():
             raise ValueError("the host must supply the authenticated actor")
-        if not isinstance(request, dict) or set(request) != {
-            "base_revision",
-            "operation_id",
-            "model",
-        }:
+        fields = {"base_revision", "operation_id", "model"}
+        if not isinstance(request, dict) or set(request) not in (
+            fields,
+            fields | {"intent", "input_refs"},
+        ):
             raise Refused(
                 "WRITE_CONTRACT",
-                "Expected base_revision, operation_id and model only",
+                "Expected base_revision, operation_id, model and optional intent with input_refs",
                 "Read the contract; generated products and source paths are not model inputs",
             )
         if any(
@@ -487,9 +692,15 @@ class Workspace:
                 "Invalid revision or operation identity",
                 "Use opaque IDs from the host",
             )
-        parse_document(request["model"])
+        doc = parse_document(request["model"])
+        trace = None
+        if "intent" in request or (isinstance(doc, dict) and "calculations" in doc):
+            trace = {k: request.get(k) for k in ("intent", "input_refs")}
+            change_mod.validate_input(trace)
         digest = business.digest({"request": request, "actor": actor})
-        with self._db(write=True) as db:
+        with self._db(write=not preview) as db:
+            if preview:
+                db.execute("BEGIN")
             operation = db.execute(
                 "SELECT * FROM operations WHERE id = ?", (request["operation_id"],)
             ).fetchone()
@@ -501,18 +712,33 @@ class Workspace:
                         "Reuse the original payload for retry, or allocate a new operation ID",
                         409,
                     )
-                return json.loads(operation["receipt"])
+                saved = json.loads(operation["receipt"])
+                if not preview:
+                    return saved
             settings = json.loads(
                 db.execute("SELECT payload FROM settings WHERE id = 1").fetchone()[0]
             )
             base, current = self._row(db, request["base_revision"]), self._row(db)
+            if preview:
+                target = saved["revision"] if operation else current["id"]
+                history = self._replay(db, settings, target)
+                if operation:
+                    return {**history, "model_utf8_bytes": len(request["model"].encode())}
             content = request["model"]
+            prior = json.loads(current["registry"])
+            if prior.get("compilations") and not trace:
+                change_mod.refuse("This history requires intent and input_refs")
+            if prior.get("compilations") and "lineage" not in prior:
+                overlay = json.loads(current["model"]).get("business")
+                if overlay:
+                    prior["lineage"] = sorted(calculation_lineage.obligations(overlay))
             # Validate the author's branch first, before attempting a merge.
             compile_model(
                 content,
                 settings["baseline"],
                 json.loads(base["registry"]),
                 namespace=settings["namespace"],
+                change=trace,
             )
             is_merged = base["id"] != current["id"]
             if is_merged:
@@ -528,8 +754,9 @@ class Workspace:
                 model, registry = compile_model(
                     content,
                     settings["baseline"],
-                    json.loads(current["registry"]),
+                    prior,
                     namespace=settings["namespace"],
+                    change=trace,
                 )
             except ValueError as error:
                 if is_merged:
@@ -543,9 +770,23 @@ class Workspace:
                         409,
                     ) from error
                 raise
+            change = None
+            if trace:
+                change = dict(
+                    trace,
+                    actor=actor,
+                    operation_id=request["operation_id"],
+                    base_revision=request["base_revision"],
+                )
             revision, products = self._compile(
-                content, model, registry, settings, parent=current["id"]
+                content, model, registry, settings, parent=current["id"], change=change
             )
+            if preview:
+                return {
+                    **products,
+                    "model_utf8_bytes": len(content.encode()),
+                    "revisions_checked": history["revisions_checked"],
+                }
             self._insert(
                 db,
                 revision,
@@ -565,6 +806,17 @@ class Workspace:
                 "merged": is_merged,
                 "context_digest": products["context"]["context_digest"],
             }
+            if trace:
+                receipt.update(trace, actor=actor)
+            if is_merged:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS merge_inputs "
+                    "(operation_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
+                )
+                db.execute(
+                    "INSERT INTO merge_inputs VALUES (?,?)",
+                    (request["operation_id"], request["model"]),
+                )
             db.execute(
                 "INSERT INTO operations VALUES (?, ?, ?)",
                 (request["operation_id"], digest, _json(receipt)),
@@ -587,6 +839,14 @@ def main():
             operation = request.get("operation")
             if operation == "contract" and set(request) == {"operation"}:
                 result = store.contract()
+            elif operation == "capabilities" and set(request) == {"operation"}:
+                result = store.capabilities()
+            elif operation == "preflight" and set(request) <= {
+                "operation", "request", "revision", "context_digest", "view"
+            }:
+                result = store.preflight(actor=args.actor, **{
+                    k:v for k,v in request.items() if k != "operation"
+                })
             elif operation == "overview" and set(request) == {"operation"}:
                 result = store.overview()
             elif operation == "apply" and set(request) == {"operation", "request"}:

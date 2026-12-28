@@ -388,7 +388,7 @@ if (!BUNDLE.bridges.length) {
 /* ── the compiler already decided everything; we only look it up ───── */
 const coordKey = () =>
   Object.keys(state.at).sort().map(k => `${k}=${state.at[k]}`).join(',');
-const view   = () => isBusiness() ? businessGraph() : isSchema() ? schemaGraph() : BUNDLE.views[`${state.basis ?? ''}|${coordKey()}`];
+const view   = () => isBusiness() ? businessGraph() : isSchema() ? schemaGraph() : /*__CALC_VIEW__*/BUNDLE.views[`${state.basis ?? ''}|${coordKey()}`];
 const bridge = () => BUNDLE.diffs[`${state.bridge || defaultBridgeName()}|${coordKey()}`];
 function defaultBridgeName() {
   const b = BUNDLE.bridges[0];
@@ -1225,7 +1225,7 @@ function showNode(n) {
   }
   if (n.kind === 'type') rows.push(showGroup(n.id));
   $('panel').innerHTML = rows.join('');
-  attachBrowse(n);
+  /*__CALC_INPUTS__*/attachBrowse(n);
   if(n.kind==='instance') {
     const button=document.createElement('button');button.textContent=t(graphFields.has(n.id)?'收起图上字段':'在图上展开字段');
     button.onclick=()=>graphActivate(n);$('panel').prepend(button);

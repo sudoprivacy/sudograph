@@ -207,9 +207,16 @@ def render(b: dict[str, Any], template_path: str = TEMPLATE, *, language: str = 
                         transport=projection.get('context_transport', 'http')).pack()
         context_preview = {key: value for key, value in packet.items()
                            if key not in {'text', 'sudocode'}}
+    inputs = {}
+    if b.get('execution'):
+        from .calculation_lineage import graph  # noqa: PLC0415
+
+        for (job, node), edges in graph(b["business"]).items():
+            inputs.setdefault(job, {})[node] = sorted(edges)
     b = {**b, 'ui': {'language': language, 'messages': messages, 'catalogs': catalogs,
                     'reader_policy': reader_policy(),
                     'agent_context': context_preview,
+                    **({'calculation_inputs': inputs} if inputs else {}),
                     **({'review_transport': review} if review is not None else {}),
                     'subgraph_contract': subgraph_select.contract()}}
     with open(template_path, encoding="utf-8") as fh:
@@ -225,6 +232,26 @@ def render(b: dict[str, Any], template_path: str = TEMPLATE, *, language: str = 
                              ('/*__NAVIGATION__*/', 'navigation.js')]:
         with open(os.path.join(_APP, filename), encoding='utf-8') as fh:
             html = html.replace(marker, fh.read())
+    # Keep the original template byte-identical for definition-only readers.
+    extensions = {
+        "CALCULATIONS": Path(_APP, "calculations.js").read_text(encoding="utf8") if inputs else "",
+        "CALC_VIEW": "currentCalculation() || ",
+        "CALC_INPUTS": "calculationInputs(n);",
+        "CALC_LINKS": "calculationLinks(n);",
+        "UNLINKED": " && !n.calculation_refs?.length",
+    }
+    for name, code in extensions.items():
+        html = html.replace(f"/*__{name}__*/", code if inputs else "")
+    records = any(e["kind"] == "source_record"
+                  for d in b.get("business", {}).get("definitions", {}).values()
+                  for e in d.get("evidence", []))
+    html = html.replace("/*__RECORD_LINK__*/", """
+    if(evidence.kind==='source_record') {
+      const field=schemaNodes.get(evidence.ref),b=document.createElement('button');
+      b.textContent=t('查看源记录');
+      b.onclick=()=>showSourceRecords(field.parent,evidence.offset,field.column);
+      details.appendChild(b);
+    }else """ if records else "")
     html = html.replace('/*__GUIDE__*/', Path(_APP, 'guide.js').read_text(encoding='utf8'))
     html = html.replace('/*__GUIDE_STYLE__*/',
                         Path(_APP, 'vendor', 'driver.css').read_text(encoding='utf8'))

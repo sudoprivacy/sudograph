@@ -35,7 +35,7 @@ if(BUNDLE.business) {
   $('projection').querySelector('option[value="all"]').hidden=true;
   state.projection=BUNDLE.business.navigation.default;$('projection').value=state.projection;
 }
-function businessGraph() {
+/*__CALCULATIONS__*/function businessGraph() {
   const selected=BUNDLE.business.views[state.projection.slice('business:'.length)];
   if(!selected)return null;
   const have=new Map(selected.definitions.map(id=>[id,businessNodes.get(id)]));
@@ -88,7 +88,7 @@ function showBusinessNode(n) {
   if(n.purpose) {
     const p=document.createElement('p');p.textContent=bt(n.purpose.stakeholder)+' · '+bt(n.purpose.decision);$('panel').appendChild(p);
   }
-  if(n.binding_status==='unbound') {
+  if(n.binding_status==='unbound'/*__UNLINKED__*/) {
     const p=document.createElement('p');p.dataset.bindingStatus='unbound';
     p.textContent=t('待绑定源字段：概念已建立，尚不能据此计算数据。');$('panel').appendChild(p);
   }
@@ -107,7 +107,7 @@ function showBusinessNode(n) {
     b.textContent=(target.parent?schemaNodes.get(target.parent).name+'.':'')+(target.column||target.name);
     b.onclick=()=>revealSchema(id);refs.appendChild(b);
   }
-  $('panel').appendChild(refs);
+  /*__CALC_LINKS__*/$('panel').appendChild(refs);
   if(n.category==='metric') {
     const scope=document.createElement('p');scope.textContent=t('汇总范围')+'：'+bt(n.scope);$('panel').appendChild(scope);
     const grain=document.createElement('p');grain.textContent=t('明细粒度')+'：'+n.grain.map(id=>{
@@ -127,7 +127,7 @@ function showBusinessNode(n) {
     const details=document.createElement('details'),summary=document.createElement('summary');
     summary.textContent=t('引用证据');details.appendChild(summary);
     const quote=document.createElement('pre');quote.className='op';quote.textContent=evidence.quote;details.appendChild(quote);
-    if(evidence.kind==='source_sql') {
+    /*__RECORD_LINK__*/if(evidence.kind==='source_sql') {
       const target=schemaNodes.get(evidence.ref),b=document.createElement('button');b.textContent=target.name;
       b.onclick=()=>revealSchema(target.id);details.appendChild(b);
     }else {

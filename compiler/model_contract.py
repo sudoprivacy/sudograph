@@ -6,10 +6,12 @@ import tempfile
 from pathlib import Path
 
 from . import business, source_schema
+from . import change as change_mod
 from .spec import read_document
 
 SOURCE_REQUEST = "sudograph-source-request/v1"
 MODEL_FILE = "model.yaml"
+MAX_MODEL_BYTES = 8 * 1024 * 1024
 
 
 class Refused(ValueError):
@@ -19,10 +21,16 @@ class Refused(ValueError):
 
 
 def parse_document(content):
-    if not isinstance(content, str) or len(content.encode("utf8")) > 2 * 1024 * 1024:
+    if isinstance(content, str) and len(content.encode("utf8")) > MAX_MODEL_BYTES:
+        raise Refused(
+            "MODEL_LIMIT", "Model exceeds the registered compiler UTF-8 byte limit",
+            {"model_utf8_bytes":len(content.encode("utf8")), "max_model_utf8_bytes":MAX_MODEL_BYTES,
+             "action":"Choose a compatible compiler. Do not flatten dependencies."},
+        )
+    if not isinstance(content, str):
         raise Refused(
             "MODEL_REQUIRED",
-            "model must be UTF-8 YAML within 2 MiB",
+            "model must be UTF-8 YAML within 8 MiB",
             "Submit checked model inputs, never generated HTML",
         )
     with tempfile.TemporaryDirectory(prefix="sudograph-model-") as folder:
@@ -31,7 +39,7 @@ def parse_document(content):
         return read_document(str(path))
 
 
-def compile_model(content, baseline, previous=None, *, namespace=None, _history=False):
+def compile_model(content, baseline, previous=None, *, namespace=None, _history=False, change=None):
     source_schema.validate(baseline["source_schema"])
     if (
         baseline.get("projection", {}).get("mode") != "source_projection"
@@ -54,7 +62,13 @@ def compile_model(content, baseline, previous=None, *, namespace=None, _history=
                 "phase one accepts only the registered source request",
                 "Put authored business definitions in a phase-two overlay",
             )
+        if (previous or {}).get("lineage"):
+            raise Refused("LINEAGE_LOST", "The edit would remove all calculation lineage",
+                          "Retain the original calculations and their references", 409)
         model, registry = baseline, previous or {}
+        if change is not None:
+            registry = {"format": business.REGISTRY, "definitions": {}, **registry,
+                        "compilations": change_mod.retain(registry, doc, change)}
     else:
         if namespace is not None and doc.get("namespace") != namespace:
             raise Refused(
@@ -65,9 +79,11 @@ def compile_model(content, baseline, previous=None, *, namespace=None, _history=
         if _history and doc.get("format") == "sudograph-business-overlay/v3":
             # Only the operator-anchored target history uses this decoder. New
             # submissions, CI, release checks and HTML rendering remain strict.
-            decoded = business.compile_document(doc, baseline["source_schema"], _history=True)
+            decoded = business.compile_document(
+                doc, baseline["source_schema"], previous=previous, _history=True, change=change,
+            )
             model = {"business": decoded}
         else:
-            model = business.build(doc, baseline, previous=previous)
-        registry = business.registry(model, previous or {})
+            model = business.build(doc, baseline, previous=previous, change=change)
+        registry = business.registry(model, previous or {}, change=change)
     return model, registry

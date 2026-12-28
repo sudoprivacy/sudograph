@@ -93,6 +93,15 @@ class Builder:
         if isinstance(node, expr.IsNull):
             op = 'IS NOT NULL' if node.negated else 'IS NULL'
             return f"({self.emit(node.operand, row, this)} {op})"
+        if isinstance(node, expr.Floor):
+            return f"FLOOR({self.emit(node.operand, row, this, decimal_math=decimal_math)})"
+        if isinstance(node, expr.Case):
+            branches = ' '.join(
+                f"WHEN {self.emit(condition, row, this)} THEN "
+                f"{self.emit(value, row, this, decimal_math=decimal_math)}"
+                for condition, value in node.branches)
+            default = self.emit(node.otherwise, row, this, decimal_math=decimal_math)
+            return f"(CASE {branches} ELSE {default} END)"
         if isinstance(node, expr.Bin):
             left = self.emit(node.left, row, this, decimal_math=decimal_math)
             right = self.emit(node.right, row, this, decimal_math=decimal_math)

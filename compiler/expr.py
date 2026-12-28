@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from math import floor
 from typing import Any
 
 from . import sql_parser
@@ -104,6 +105,17 @@ class IsNull:
 
 
 @dataclass(frozen=True)
+class Floor:
+    operand: Any
+
+
+@dataclass(frozen=True)
+class Case:
+    branches: tuple[tuple[Any, Any], ...]
+    otherwise: Any
+
+
+@dataclass(frozen=True)
 class Select:
     """A scalar subquery: one aggregate over one type, optionally filtered."""
 
@@ -166,6 +178,14 @@ def evaluate(
         return None if value is None else -value
     if isinstance(node, IsNull):
         return (run(node.operand) is not None) == node.negated
+    if isinstance(node, Floor):
+        value = run(node.operand)
+        return None if value is None else floor(value)
+    if isinstance(node, Case):
+        for condition, value in node.branches:
+            if run(condition):
+                return run(value)
+        return run(node.otherwise)
     if isinstance(node, Select):
         if agg is not None:
             answered = agg(node, scope)
@@ -239,8 +259,11 @@ def aggregated_types(node: Any) -> set[str]:
     if isinstance(node, Select):
         inner = aggregated_types(node.where) if node.where is not None else set()
         return {node.type_name} | inner
-    if isinstance(node, (Not, Neg)):
+    if isinstance(node, (Not, Neg, Floor)):
         return aggregated_types(node.operand)
+    if isinstance(node, Case):
+        children = [child for pair in node.branches for child in pair] + [node.otherwise]
+        return set().union(*(aggregated_types(child) for child in children))
     if isinstance(node, IsNull):
         return aggregated_types(node.operand)
     if isinstance(node, Bin):
@@ -266,8 +289,11 @@ def numeric_literals(node: Any) -> list[Any]:
         v = node.value
         ok = isinstance(v, (int, float)) and not isinstance(v, bool)
         return [v] if ok and v not in IDENTITY_LITERALS else []
-    if isinstance(node, (Not, Neg)):
+    if isinstance(node, (Not, Neg, Floor)):
         return numeric_literals(node.operand)
+    if isinstance(node, Case):
+        children = [child for pair in node.branches for child in pair] + [node.otherwise]
+        return [value for child in children for value in numeric_literals(child)]
     if isinstance(node, IsNull):
         return numeric_literals(node.operand)
     if isinstance(node, Bin):
@@ -288,8 +314,11 @@ def referenced_names(node: Any) -> set[str]:
     """
     if isinstance(node, Ref):
         return {node.name}
-    if isinstance(node, (Not, Neg)):
+    if isinstance(node, (Not, Neg, Floor)):
         return referenced_names(node.operand)
+    if isinstance(node, Case):
+        children = [child for pair in node.branches for child in pair] + [node.otherwise]
+        return set().union(*(referenced_names(child) for child in children))
     if isinstance(node, IsNull):
         return referenced_names(node.operand)
     if isinstance(node, Bin):
@@ -304,6 +333,10 @@ def to_sql(node: Any) -> str:
     def ident(name):
         return '"' + name.replace('"', '""') + '"'
 
+    def operand(child):
+        rendered = to_sql(child)
+        return '(' + rendered + ')' if isinstance(child, Select) else rendered
+
     if isinstance(node, Lit):
         if node.value is None:
             return 'NULL'
@@ -315,11 +348,17 @@ def to_sql(node: Any) -> str:
     if isinstance(node, Path):
         return '.'.join(ident(p) for p in node.parts)
     if isinstance(node, (Not, Neg)):
-        return f"({'NOT ' if isinstance(node, Not) else '-'}{to_sql(node.operand)})"
+        return f"({'NOT ' if isinstance(node, Not) else '-'}{operand(node.operand)})"
     if isinstance(node, IsNull):
-        return f"({to_sql(node.operand)} IS {'NOT ' if node.negated else ''}NULL)"
+        return f"({operand(node.operand)} IS {'NOT ' if node.negated else ''}NULL)"
+    if isinstance(node, Floor):
+        return f"FLOOR({operand(node.operand)})"
+    if isinstance(node, Case):
+        branches = ' '.join(f"WHEN {operand(condition)} THEN {operand(value)}"
+                            for condition, value in node.branches)
+        return f"(CASE {branches} ELSE {operand(node.otherwise)} END)"
     if isinstance(node, Bin):
-        return f"({to_sql(node.left)} {node.op.upper()} {to_sql(node.right)})"
+        return f"({operand(node.left)} {node.op.upper()} {operand(node.right)})"
     if isinstance(node, Select):
         prop = '*' if node.prop is None else '.'.join(ident(p) for p in node.prop.split('.'))
         tail = ' WHERE ' + to_sql(node.where) if node.where is not None else ''

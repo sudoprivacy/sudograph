@@ -18,10 +18,13 @@ def _verify(args):
         store = Workspace(args.workspace)
         if not args.revision or not args.context_digest:
             raise ValueError("supply the original --revision and --context-digest")
-        if args.view is not None or args.sheet is not None:
+        if args.view is not None or args.sheet is not None or args.calculation_nodes is not None:
             if not args.view or not args.sheet:
                 raise ValueError("a definition register requires both --view and --sheet")
-            target = Publication(args.workspace, args.revision, args.context_digest, args.view)
+            scope = (json.loads(Path(args.calculation_nodes).read_text(encoding="utf8"))
+                     if args.calculation_nodes is not None else [])
+            target = Publication(args.workspace, args.revision, args.context_digest, args.view,
+                                 calculation_nodes=scope)
             return target.verify(
                 store, html=Path(args.artifact).read_bytes(), sheet=Path(args.sheet).read_bytes(),
             )
@@ -29,7 +32,8 @@ def _verify(args):
             args.artifact, revision=args.revision, context_digest=args.context_digest,
         )
 
-    if any(v is not None for v in (args.revision, args.context_digest, args.view, args.sheet)):
+    if any(v is not None for v in (args.revision, args.context_digest, args.view, args.sheet,
+                                  args.calculation_nodes)):
         raise ValueError("publication parameters require --workspace")
     saved = html_export.model(args.artifact)
     checked = json.loads(Path(args.model).read_text(encoding="utf8")) if args.model else saved
@@ -50,6 +54,7 @@ def main(argv=None):
     parser.add_argument("--context-digest")
     parser.add_argument("--view", help="business:<compiled view key>")
     parser.add_argument("--sheet", help="paired Excel XML spreadsheet")
+    parser.add_argument("--calculation-nodes", help="Operator-approved job/node pairs in JSON")
     args = parser.parse_args(argv)
     try:
         result = _verify(args)
