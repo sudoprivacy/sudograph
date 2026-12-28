@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from . import app, html_export
+from .model_contract import Refused
 from .publication import Publication
 from .workspace import Workspace
 
@@ -71,6 +72,8 @@ def main(argv=None):
         return 0
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
         print(f"Export refused: {exc}", file=sys.stderr)
+        if isinstance(exc, Refused) and exc.code == "PUBLICATION_DRIFT":
+            print(json.dumps(exc.recovery, sort_keys=True), file=sys.stderr)
         return 2
 
 

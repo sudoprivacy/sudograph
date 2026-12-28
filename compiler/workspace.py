@@ -15,6 +15,7 @@ import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -52,6 +53,77 @@ def _changed_blocks(saved, packet):
     if len(blocks) > len(expected):
         changed.append("extra_blocks")
     return changed
+
+
+def _field_changes(left, right, allowed):
+    """Compare serialized values (including number types), only naming fixed slots."""
+    return {
+        key if key in allowed else "other"
+        for key in left.keys() | right.keys()
+        if key not in left or key not in right or _json(left[key]) != _json(right[key])
+    }
+
+
+def _model_drift(saved, model):
+    """Summarize a refusal. Never expose job names, view IDs or customer fields."""
+    try:
+        stored = json.loads(saved)
+        if not isinstance(stored, dict):
+            return {"sections": ["invalid"]}
+        sections = _field_changes(stored, model, {
+            "execution", "views", "business", "projection", "source_schema",
+            "calculation_views", "calculation_focus",
+        })
+        report = {"sections": sorted(sections) or ["serialization"]}
+        if "execution" not in sections:
+            return report
+        old, new = stored.get("execution"), model.get("execution")
+        if not all(isinstance(x, dict) and isinstance(x.get("jobs"), dict) for x in (old, new)):
+            return report
+        old, new = old["jobs"], new["jobs"]
+        changed = imported = 0
+        jobs, views = Counter(), Counter()
+        for name in old.keys() | new.keys():
+            if name not in old or name not in new:
+                fields = {"missing" if name not in old else "unexpected"}
+            elif not isinstance(old[name], dict):
+                fields = {"invalid"}
+            else:
+                fields = _field_changes(old[name], new[name], {
+                    "values", "views", "spec_digest", "imports", "bindings",
+                    "checks_passed", "focus",
+                })
+            if not fields:
+                continue
+            changed += 1
+            imported += bool(new.get(name, {}).get("imports"))
+            jobs.update(fields)
+            if "views" in fields:
+                views.update(_view_changes(old[name].get("views"), new[name]["views"]))
+        report.update(
+            jobs_checked=len(new), jobs_changed=changed, changed_with_imports=imported,
+            job_fields=dict(sorted(jobs.items())), view_fields=dict(sorted(views.items())),
+        )
+        return report
+    except (ValueError, RecursionError):
+        return {"sections": ["invalid"]}
+
+
+def _view_changes(stored, expected):
+    """Each changed component counts once per job, even with multiple views."""
+    if not isinstance(stored, dict):
+        return {"invalid"}
+    changes = set()
+    if stored.keys() != expected.keys():
+        changes.add("inventory")
+    for key in stored.keys() & expected.keys():
+        if not isinstance(stored[key], dict):
+            changes.add("invalid")
+            continue
+        changes.update(_field_changes(stored[key], expected[key], {
+            "nodes", "edges", "groups", "checks", "ontology", "basis", "dimensions", "measurement",
+        }))
+    return changes
 
 
 def _dump(value):
@@ -440,6 +512,41 @@ class Workspace:
             cls._history_error()
         return change
 
+    @classmethod
+    def _rebuild(cls, row, compiled, registry, settings, *, change, archived):
+        def derive(model):
+            if archived and "calculation_views" in model:
+                model = {**model, "views": {"|": next(iter(model["calculation_views"].values()))}}
+            return cls._derive(
+                row["content"], model, registry, settings,
+                parent=row["parent"], change=change, archived=archived,
+            )
+
+        current = derive(compiled)
+        if not archived or current[0] == row["id"] or "execution" not in compiled:
+            return current
+
+        # Early readers inserted aliases in the original YAML declaration order.
+        # Rebuild from that document, never the stored product or a permutation
+        # of the output. Only the original revision can select an edition.
+        jobs = compiled["business"]["document"]["calculations"]
+        aliases = {name: tuple(job.get("imports", {})) for name, job in jobs.items()}
+        if all(list(keys) == sorted(keys) for keys in aliases.values()):
+            return current
+        for traversal in (False, True):
+            if traversal and not any(
+                len({ref["job"] for ref in job.get("imports", {}).values()}) > 1
+                for job in jobs.values()
+            ):
+                break
+            with calculation.compilation(
+                _archive_aliases=aliases, _archive_traversal=traversal
+            ):
+                candidate = derive(calculation.attach(compiled))
+                if candidate[0] == row["id"]:
+                    return candidate
+        return current
+
     @calculation.compilation()
     def _replay(self, db, settings, revision):
         chain = {}
@@ -474,11 +581,8 @@ class Workspace:
             )
             if archived:
                 registry.pop("lineage", None)
-                if "calculation_views" in model:
-                    model["views"] = {"|": next(iter(model["calculation_views"].values()))}
-            actual, model, packet = self._derive(
-                row["content"], model, registry, settings,
-                parent=row["parent"], change=change, archived=archived,
+            actual, model, packet = self._rebuild(
+                row, model, registry, settings, change=change, archived=archived
             )
             language = settings["language"]
             html_matches = (
@@ -500,6 +604,8 @@ class Workspace:
                     "revision_count": len(chain),
                     "mismatches": mismatches,
                 }
+                if not checks["model"]:
+                    recovery["model_drift"] = _model_drift(row["model"], model)
                 if not checks["context"]:
                     recovery["context_blocks"] = _changed_blocks(row["context"], packet)
                 raise Refused(

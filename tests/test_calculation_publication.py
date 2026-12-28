@@ -13,7 +13,7 @@ import yaml
 from jsonschema import Draft202012Validator
 from playwright.sync_api import expect, sync_playwright
 
-from compiler import app, calculation_archive, check_export
+from compiler import app, calculation_archive, calculation_lineage, calculation_link, check_export
 from compiler.context import Reader
 from compiler.gateway import Denied, FileCapabilities
 from compiler.model_contract import Refused
@@ -438,6 +438,7 @@ def test_replay_reports_first_mismatching_products_without_echoing_payloads(tmp_
     ]) == 2
     refusal = capsys.readouterr().err
     assert "revision 1/2 (context, html)" in refusal
+    assert json.loads(refusal.splitlines()[-1])["context_blocks"] == ["source_catalog"]
     assert "private" not in refusal
     assert sha256(store.path.read_bytes()).digest() == original
 
@@ -458,6 +459,154 @@ def test_replay_reports_multiple_mismatches_on_a_non_root_revision(tmp_path):
     details = caught.value.recovery
     assert details["revision_index"] == details["revision_count"] == 2
     assert details["mismatches"] == ["registry", "model"]
+
+
+@pytest.mark.parametrize(
+    ("damage", "section", "component"),
+    [
+        ("label", "views", "nodes"),
+        ("value", "values", None),
+        ("edge", "views", "edges"),
+        ("extra", "views", "other"),
+        ("missing", "missing", None),
+        ("invalid", "invalid", None),
+    ],
+)
+def test_replay_counts_execution_drift_without_exposing_identifiers(
+    tmp_path, damage, section, component
+):
+    store, doc = example(tmp_path)
+    store.apply(edit(store, doc), actor="a")
+    pin = store.head()
+    product = store.read(product="model")
+    jobs = product["execution"]["jobs"]
+    view = jobs["plan"]["views"]["|"]
+    if damage == "label":
+        view["nodes"][0]["label"] = "undisclosed"
+    if damage == "value":
+        # True and 1 compare equal in Python but are different publication values.
+        assert jobs["plan"]["values"]["|"]["increment"] == 1
+        jobs["plan"]["values"]["|"]["increment"] = True
+    if damage == "edge":
+        view["edges"].reverse()
+    if damage == "extra":
+        view["undisclosed"] = "private"
+    if damage == "missing":
+        del jobs["plan"]
+    if damage == "invalid":
+        jobs["plan"] = ["undisclosed"]
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute(
+            "UPDATE revisions SET model=? WHERE id=?",
+            (json.dumps(product, sort_keys=True, separators=(",", ":")), pin["revision"]),
+        )
+        db.commit()
+    with pytest.raises(Refused) as caught:
+        store.preflight(**pin)
+    assert caught.value.code == "PUBLICATION_DRIFT"
+    report = caught.value.recovery
+    assert report["mismatches"] == ["model"]
+    assert report["model_drift"] == {
+        "sections": ["execution"],
+        "jobs_checked": 2,
+        "jobs_changed": 1,
+        "changed_with_imports": 1,
+        "job_fields": {section: 1},
+        "view_fields": {component: 1} if component else {},
+    }
+    for text in ("undisclosed", "private", "plan", "detail", "increment", "upstream"):
+        assert text not in json.dumps(report)
+
+
+@pytest.mark.parametrize("visit_imports", [False, True])
+def test_archived_alias_order_must_come_from_the_author_document(
+    tmp_path, monkeypatch, visit_imports
+):
+    store, doc = example(tmp_path)
+    jobs = doc["calculations"]
+    jobs["second"] = copy.deepcopy(jobs["detail"])
+    jobs["plan"]["imports"] = {
+        "upstream": {"job": "detail", "node": "total"},
+        "another": {"job": "second", "node": "total"},
+        "third": {"job": "detail", "node": "unrelated"},
+    }
+    request = edit(store, doc)
+    request["model"] = yaml.safe_dump(doc, sort_keys=False)
+    order = list(jobs["plan"]["imports"])
+    original = Workspace._compile
+    render = app.render
+
+    def write_old(content, model, registry, settings, **kwargs):
+        if "execution" in model:
+            model["views"] = {"|": next(iter(model["calculation_views"].values()))}
+            registry.pop("lineage", None)
+        return original(content, model, registry, settings, **kwargs)
+
+    def old_render(model, **kwargs):
+        # The earlier reader did not yet embed the new calculation input index.
+        with monkeypatch.context() as patch:
+            patch.setattr(calculation_lineage, "graph", lambda _: {})
+            return render(model, **kwargs)
+
+    def old_compose(name, definitions, specs, closure, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(calculation_link, "sorted", old_order, raising=False)
+            return compose(name, definitions, specs, closure, **kwargs)
+
+    def old_order(items):
+        return order if set(items) == set(order) else sorted(items)
+
+    compose = calculation_link.compose
+    # Reproduce the historical producer, not a permutation of a stored product.
+    with monkeypatch.context() as patch:
+        if visit_imports:
+            patch.setattr(calculation_link, "sorted", old_order, raising=False)
+        patch.setattr(calculation_link, "compose", old_compose)
+        patch.setattr(Workspace, "_compile", staticmethod(write_old))
+        patch.setattr(app, "render", old_render)
+        store.apply(request, actor="a")
+    pin = store.head()
+    html = store.read(product="html")
+    _, _, payload = html.partition("const BUNDLE = ")
+    bundle, end = json.JSONDecoder().raw_decode(payload)
+    tail = payload[end:]
+    assets = {k: bundle["ui"][k] for k in ("catalogs", "reader_policy", "subgraph_contract")}
+    digest = sha256(json.dumps(assets, ensure_ascii=False).encode()).hexdigest()
+    model = store.read(product="model")
+
+    def aliases(product):
+        nodes = product["execution"]["jobs"]["plan"]["views"]["|"]["nodes"]
+        return [node["id"] for node in nodes if node["id"] in order]
+
+    assert aliases(model) == order != sorted(order)
+    # Without an independently registered edition there must be no fallback.
+    with pytest.raises(Refused, match="Stored publication differs"):
+        store.preflight(**pin)
+    with monkeypatch.context() as patch:
+        edition = len(tail), sha256(tail.encode()).hexdigest()
+        patch.setitem(calculation_archive._RENDERERS, edition, digest)
+        # The initial registration uses the current test template as well.
+        patch.setattr(calculation_archive, "recognizes", lambda candidate: candidate == html)
+        rebuilt = store.checked_products(**pin)
+        assert rebuilt["model"] == model and rebuilt["html"] == html
+        following = edit(store, doc, op="following")
+        following["model"] = request["model"]
+        store.apply(following, actor="a")
+        assert aliases(store.read(product="model")) == sorted(order)
+        assert store.preflight(**store.head())["revisions_checked"] == 3
+        # Even a pure list permutation, with every value unchanged, is tampering.
+        model["execution"]["jobs"]["plan"]["views"]["|"]["nodes"].reverse()
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute(
+                "UPDATE revisions SET model=? WHERE id=?",
+                (json.dumps(model, sort_keys=True, separators=(",", ":")), pin["revision"]),
+            )
+            db.commit()
+        with pytest.raises(Refused) as caught:
+            store.checked_products(**store.head())
+        assert caught.value.code == "PUBLICATION_DRIFT"
+        assert caught.value.recovery["revision_index"] == 2
+        assert caught.value.recovery["model_drift"]["view_fields"] == {"nodes": 1}
 
 
 def test_source_archive_requires_the_whole_historical_packet_and_reader(tmp_path, monkeypatch):
