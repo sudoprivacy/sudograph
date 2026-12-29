@@ -161,7 +161,7 @@ def preserve(previous, overlay):
     return sorted(current)
 
 
-def selection(overlay, view):
+def selection(overlay, view, *, keep_aliases=False):
     target = overlay["views"].get(view.removeprefix("business:"))
     if not view.startswith("business:") or not target:
         raise Refused("VIEW_UNKNOWN", "Unknown business view", "Select a compiled view", 409)
@@ -186,7 +186,7 @@ def selection(overlay, view):
             item = edge
             # An alias is a link to an original node, not another calculation.
             while (
-                item[0] == "node"
+                not keep_aliases and item[0] == "node"
                 and item[2] in jobs[item[1]].get("imports", {})
                 and (item[1:] not in root_ids)
             ):

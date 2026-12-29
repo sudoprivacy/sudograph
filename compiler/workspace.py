@@ -21,7 +21,16 @@ from pathlib import Path
 
 import yaml
 
-from . import app, business, calculation, calculation_archive, calculation_lineage, html_export
+from . import (
+    app,
+    business,
+    calculation,
+    calculation_archive,
+    calculation_gaps,
+    calculation_guide,
+    calculation_lineage,
+    html_export,
+)
 from . import change as change_mod
 from .business_contract import document_schema
 from .context import Reader, registered_pointers
@@ -398,11 +407,22 @@ class Workspace:
                 db.execute("SELECT payload FROM settings WHERE id = 1").fetchone()[0]
             )
             row = self._row(db)
+            baseline = parse_document(row["content"])["baseline"]
+            schema = document_schema(settings["namespace"], baseline)
+            guide = calculation_guide.add_example(schema, settings["baseline"]["source_schema"])
+            digest = json.loads(row["context"])["context_digest"]
+            guide["catalog_read"]["request"].update(revision=row["id"], context_digest=digest)
             return {
                 "format": FORMAT,
-                "revision": row["id"],
+                "revision": row["id"], "context_digest": digest,
                 "namespace": settings["namespace"],
-                "baseline": parse_document(row["content"])["baseline"],
+                "baseline": baseline,
+                "calculation_gaps": {
+                    **calculation_gaps.capability(), **guide,
+                    "queries": calculation_gaps.queries(
+                        json.loads(row["model"]), row["id"], digest
+                    ),
+                },
                 "model": row["content"],
                 "preflight": {"operation":"preflight", "inputs":[["request"],
                               ["revision", "context_digest"]],
@@ -413,9 +433,7 @@ class Workspace:
                     "accepted_format": business.FORMAT,
                     "max_model_utf8_bytes": MAX_MODEL_BYTES,
                     "calculation_change": change_mod.schema(),
-                    "document_schema": document_schema(
-                        settings["namespace"], parse_document(row["content"])["baseline"]
-                    ),
+                    "document_schema": schema,
                     "effects": "model, graph and context only; source is read-only",
                 },
             }
@@ -684,7 +702,15 @@ class Workspace:
         """Verify historical bytes and report structural breaks. Never return products."""
         return self._pinned_replay(revision, context_digest, audit=True)
 
-    def _pinned_replay(self, revision, context_digest, *, audit):
+    def calculation_gaps(self, *, revision, context_digest, view):
+        """Inspect the original, verified view without granting publication or edit rights."""
+        if not isinstance(view, str) or not view.startswith("business:"):
+            raise Refused(
+                "VIEW_UNKNOWN", "Expected business:<key>", "Use contract.calculation_gaps"
+            )
+        return self._pinned_replay(revision, context_digest, audit=True, gap_view=view)
+
+    def _pinned_replay(self, revision, context_digest, *, audit, gap_view=None):
         if not all(isinstance(value, str) and value for value in (revision, context_digest)):
             raise Refused(
                 "PUBLICATION_PIN",
@@ -698,15 +724,25 @@ class Workspace:
             )
             db.execute("PRAGMA query_only=ON")
             products = self._replay(db, settings, revision, audit=audit)
-        actual = products["context_digest"] if audit else products["context"]["context_digest"]
-        if actual != context_digest:
-            raise Refused(
-                "CONTEXT_STALE",
-                "Context digest does not match this revision",
-                "Use the original review pointer",
-                409,
-            )
-        return products
+            actual = products["context_digest"] if audit else products["context"]["context_digest"]
+            if actual != context_digest:
+                raise Refused(
+                    "CONTEXT_STALE",
+                    "Context digest does not match this revision",
+                    "Use the original review pointer",
+                    409,
+                )
+            if gap_view is not None:
+                if any(issue["revision_index"] == products["revisions_checked"]
+                       for issue in products.get("citation_issues", [])):
+                    raise Refused(
+                        "CITATION_INVALID", "Invalid evidence references at this revision",
+                        "Inspect audit_history and correct the citations before listing gaps", 409,
+                    )
+                # _replay compared this entire product inside the same read transaction.
+                model = json.loads(self._row(db, revision)["model"])
+                return {**products, **calculation_gaps.checklist(model, gap_view)}
+            return products
 
     def verify_export(self, path, *, revision, context_digest):
         """Check native or packed HTML without trusting the artifact to select the model."""
@@ -764,6 +800,16 @@ class Workspace:
             return row[product] if product in {"html", "content"} else json.loads(row[product])
 
     def context_read(self, request):
+        if isinstance(request, dict) and request.get("id") == "calculation_gaps":
+            if set(request) != {"revision", "context_digest", "id", "view"}:
+                raise Refused(
+                    "READ_CONTRACT", "A checklist requires an exact revision, digest and view",
+                    "Use contract.calculation_gaps.queries",
+                )
+            return self.calculation_gaps(
+                revision=request["revision"], context_digest=request["context_digest"],
+                view=request["view"],
+            )
         if (
             not isinstance(request, dict)
             or set(request)
@@ -800,7 +846,7 @@ class Workspace:
             settings = json.loads(
                 db.execute("SELECT payload FROM settings WHERE id = 1").fetchone()[0]
             )
-        return Reader(
+        result = Reader(
             model,
             revision=request["revision"],
             pointers=settings["pointers"],
@@ -815,6 +861,12 @@ class Workspace:
             **{k: v for k, v in request.items() if k not in {"id", "revision", "context_digest"}},
         )
 
+        if request["id"].startswith("calculation/") and not request.get("records"):
+            result["gap_queries"] = calculation_gaps.queries(
+                model, request["revision"], request["context_digest"]
+            )
+        return result
+
     def capabilities(self):
         with self._db() as db:
             settings = json.loads(
@@ -828,6 +880,7 @@ class Workspace:
             "lineage": calculation_lineage.FORMAT,
             "replay": "root-to-revision",
             "history_audit": "audit_history",
+            "calculation_gaps": calculation_gaps.capability(),
             "snapshot_complete": bool(settings["baseline"]["source_schema"].get("record_complete")),
             "calculation_write_requires": ["intent", "input_refs"],
             "publication": {"operator_scope":"calculation_nodes", "named_bases":False,
@@ -872,6 +925,7 @@ class Workspace:
             result.update(calculation_lineage.preflight(
                 products["model"]["business"], view, required
             ))
+            result["gap_summary"] = calculation_gaps.checklist(products["model"], view)["summary"]
         return result
 
     def apply(self, request, *, actor):
@@ -1059,6 +1113,13 @@ def main():
                 result = store.preflight(actor=args.actor, **{
                     k:v for k,v in request.items() if k != "operation"
                 })
+            elif operation == "calculation_gaps" and set(request) == {
+                "operation", "revision", "context_digest", "view"
+            }:
+                result = store.calculation_gaps(
+                    revision=request["revision"], context_digest=request["context_digest"],
+                    view=request["view"],
+                )
             elif operation == "audit_history" and set(request) == {
                 "operation", "revision", "context_digest"
             }:

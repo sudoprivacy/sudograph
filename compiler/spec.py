@@ -45,6 +45,9 @@ TOP_LEVEL = {
 #: Node keys that may be written per reading, as `<key>@<basis>`.
 #: Keys a node may carry beyond its expressions.
 NODE_EXTRA_KEYS = ("conversion",)
+FOLLOW_UP_KINDS = (
+    "management_assumption", "evidence_unbound", "missing_document", "reconciliation",
+)
 
 PER_BASIS = ("op", "because", "entry")
 
@@ -592,6 +595,30 @@ def _entry_problems(s: Spec, nname: str, basis: str) -> list[str]:
 def citation_problems(s: Spec) -> list[str]:
     """Resolve declared reasons in the author's namespace, before expanding imports."""
     out = []
+    for key, hook in s.hooks.items():
+        if not isinstance(hook, dict):
+            out.append(f"hook {key}: expected a mapping")
+            continue
+        if "follow_up" in hook:
+            item = hook["follow_up"]
+            if (not isinstance(item, dict) or set(item) != {"kind", "required_material"}
+                    or item["kind"] not in FOLLOW_UP_KINDS
+                    or not isinstance(item["required_material"], str)
+                    or not item["required_material"].strip()):
+                out.append(
+                    f"hook {key}: follow_up requires a kind from {FOLLOW_UP_KINDS} "
+                    "and a non-empty required_material"
+                )
+        for attr in ("owner", "resolve_when", "label"):
+            if attr == "owner" and hook.get(attr) is None:
+                continue
+            if attr in hook and (not isinstance(hook[attr], str) or not hook[attr].strip()):
+                out.append(f"hook {key}: {attr} must be non-empty text")
+        affects = hook.get("affects")
+        if (not isinstance(affects, list) or not affects
+                or not all(isinstance(n, str) and n.strip() for n in affects)
+                or len(affects) != len(set(affects))):
+            out.append(f"hook {key}: affects must list distinct node names")
     for name, node in s.nodes.items():
         for key, reason in node.items():
             if key != "because" and not key.startswith("because@"):

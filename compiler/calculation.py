@@ -11,7 +11,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from . import app, business
+from . import app, business, calculation_guide
 from . import compile as engine
 from .spec import Spec, _check_structure, citation_problems
 
@@ -21,6 +21,14 @@ SPEC_FIELDS = {"ontology", "types", "nodes", "hooks", "checks", "dimensions", "b
 
 def schema():
     text = {"type": "string", "minLength": 1}
+    spec_fields = {
+        key: {
+            "type": "array" if key in {"dimensions", "bases"} else
+            "string" if key == "ontology" else "object"
+        }
+        for key in sorted(SPEC_FIELDS)
+    }
+    spec_fields.update(calculation_guide.declarations())
     return {
         "type": "object",
         "minProperties": 1,
@@ -43,16 +51,7 @@ def schema():
                     "type": "object",
                     "required": ["ontology", "types", "nodes"],
                     "additionalProperties": False,
-                    "properties": {
-                        key: {
-                            "type": "array"
-                            if key in {"dimensions", "bases"}
-                            else "string"
-                            if key == "ontology"
-                            else "object"
-                        }
-                        for key in sorted(SPEC_FIELDS)
-                    },
+                    "properties": spec_fields,
                 },
                 "bindings": {
                     "type": "object",
@@ -208,6 +207,18 @@ def _compile_jobs(jobs, source_model, *, aliases=None, traversal=False, findings
     # into an apparent source. Each declaring job is checked exactly once.
     for name, spec in specs.items():
         issues = citation_problems(spec)
+        names = spec.nodes.keys() | jobs[name].get("imports", {}).keys()
+        for key, hook in spec.hooks.items():
+            if (
+                isinstance(hook, dict) and isinstance(hook.get("affects"), list)
+                and any(not isinstance(n, str) or n not in names for n in hook["affects"])
+            ):
+                issues.append(f"hook {key}: affects must reference local nodes or imports")
+        for key, node in spec.nodes.items():
+            if "plug_against" in node and node["plug_against"] not in names:
+                issues.append(f"node {key}: plug_against must name a local node or import")
+            if "residual_to" in node and node["residual_to"] not in spec.hooks:
+                issues.append(f"node {key}: residual_to must name a local hook")
         if issues:
             if findings is None:
                 raise ValueError("calculation spec refused: " + "; ".join(issues))

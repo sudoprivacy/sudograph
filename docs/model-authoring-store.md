@@ -95,6 +95,40 @@ Only the host launches this process. It is not an authenticated public server.
 The embedding service must authorize the project before every call and retain
 its tenant/session binding. The subprocess cannot authorize a caller from YAML.
 
+## Private calculation follow-ups
+
+The authorized workspace host can send the following JSON lines.
+
+```json
+{"operation":"capabilities"}
+{"operation":"contract"}
+```
+
+Use `contract.calculation_gaps.queries` verbatim for existing views. Each query binds
+the original revision, context digest and business view. For a new model,
+`write.document_schema.examples[1]` illustrates a recorded count with an estimate,
+an unknown quantity and a reconciliation. The example uses illustrative values.
+Check `calculation_gaps.binding` and use the supplied catalog request if needed.
+Preflight the intended edit with its actual intent and input references.
+After apply, use the receipt's revision and digest.
+
+```json
+{"operation":"calculation_gaps","revision":"<revision>","context_digest":"<digest>","view":"business:review"}
+```
+
+A checklist includes each declared (job, hook) once, even across imports.
+Direct and downstream results may overlap. Never total their values as a loss.
+A null result is unknown. A residual is the signed result minus its control
+and is withheld when that control is outside the view. A zero residual does
+not clear a declared question. Follow-up categories come from the author.
+Missing classifications stay unspecified. Source pointers are structural
+references, not proof of completeness or approval.
+
+This private read verifies every revision and reports historical dependency
+breaks. It cannot authorize publication. A malformed current citation blocks
+the checklist. The public review and publication interfaces expose no such
+operation. Reauthorize the project and actor on every host call.
+
 ## Sudowork implementation boundary
 
 The matching Sudowork branch introduces a project authority registry, separates
