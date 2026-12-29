@@ -13,7 +13,7 @@ from contextvars import ContextVar
 
 from . import app, business
 from . import compile as engine
-from .spec import Spec, check
+from .spec import Spec, _check_structure, citation_problems
 
 FORMAT = "sudograph-calculation/v1"
 SPEC_FIELDS = {"ontology", "types", "nodes", "hooks", "checks", "dimensions", "bases", "bridges"}
@@ -80,13 +80,18 @@ _products = ContextVar("calculation_products", default=None)
 
 
 @contextmanager
-def compilation(*, _archive_aliases=None, _archive_traversal=False):
+def compilation(*, _archive_aliases=None, _archive_traversal=False, _citation_findings=None):
     """Share one rebuild across validators, never across workspaces or requests."""
     # A declaration-ordered edition owns a private cache: mapping digests
     # alone cannot distinguish its historical order from canonical order.
-    token = _products.set(({}, _archive_aliases, _archive_traversal))
+    # A renderer compatibility attempt belongs to its parent revision. Other
+    # nested callers (in particular edits) always start with strict validation.
+    parent = _products.get()
+    if _archive_aliases is not None and parent is not None:
+        _citation_findings = parent[3]
+    token = _products.set(({}, _archive_aliases, _archive_traversal, _citation_findings))
     try:
-        yield
+        yield _citation_findings
     finally:
         _products.reset(token)
 
@@ -98,11 +103,13 @@ def compile_jobs(jobs, source_model):
     try:
         if local is None:
             return _compile_jobs(jobs, source_model)
-        local, aliases, traversal = local
+        local, aliases, traversal, findings = local
         key = business.digest([jobs, source_model])
         if key not in local:
             local.clear()
-            product = _compile_jobs(jobs, source_model, aliases=aliases, traversal=traversal)
+            product = _compile_jobs(
+                jobs, source_model, aliases=aliases, traversal=traversal, findings=findings
+            )
             local[key] = json.dumps(product, allow_nan=False)
         return json.loads(local[key])
     except (
@@ -116,7 +123,7 @@ def compile_jobs(jobs, source_model):
         raise ValueError("invalid calculation input or failed expression") from exc
 
 
-def _compile_jobs(jobs, source_model, *, aliases=None, traversal=False):
+def _compile_jobs(jobs, source_model, *, aliases=None, traversal=False, findings=None):
     # A source-only reader avoids recursion through business-product validation.
     from .calculation_link import compose, dependencies  # noqa: PLC0415
     from .context import Reader  # noqa: PLC0415
@@ -197,9 +204,17 @@ def _compile_jobs(jobs, source_model, *, aliases=None, traversal=False):
                 for key in SPEC_FIELDS - {"ontology"}
             },
         )
+    # Generated dependency aliases must not turn an unknown local citation
+    # into an apparent source. Each declaring job is checked exactly once.
+    for name, spec in specs.items():
+        issues = citation_problems(spec)
+        if issues:
+            if findings is None:
+                raise ValueError("calculation spec refused: " + "; ".join(issues))
+            findings.update((name, issue) for issue in issues)
     for name, job in sorted(jobs.items()):
         compiled_spec = compose(name, jobs, specs, closures[name], declared=aliases)
-        problems = check(compiled_spec)
+        problems = _check_structure(compiled_spec)
         if problems:
             raise ValueError("calculation spec refused: " + "; ".join(problems))
         bundle = app.bundle(compiled_spec)

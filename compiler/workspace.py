@@ -16,7 +16,7 @@ import re
 import sqlite3
 import sys
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import yaml
@@ -582,9 +582,12 @@ class Workspace:
             chain[target] = link["parent"]
             target = link["parent"]
         previous, seen = {}, set()
-        legacy, breaks = None, []
+        legacy, breaks, citation_issues = None, [], []
         for index, identity in enumerate(reversed(chain), start=1):
-            with _replay_step(index, len(chain)):
+            # Keep findings attributable even for repeated jobs in adjacent revisions.
+            # A read-only audit never returns the historical products from this cache.
+            scope = calculation.compilation(_citation_findings=set()) if audit else nullcontext()
+            with _replay_step(index, len(chain)), scope as findings:
                 row = self._row(db, identity)
                 change = self._change(db, row, seen)
                 archived = calculation_archive.recognizes(row["html"])
@@ -634,6 +637,8 @@ class Workspace:
                         recovery,
                         409,
                     )
+                if findings:
+                    citation_issues.append({"revision_index": index, "invalid": len(findings)})
                 # These editions predate the lineage registry. Compare the
                 # independently rebuilt graphs only AFTER the complete historical
                 # products match. Never reinterpret a new-format registry as old.
@@ -664,6 +669,7 @@ class Workspace:
                 "revision": revision, "context_digest": packet["context_digest"],
                 "revisions_checked": len(seen), "lineage_breaks": breaks,
                 "lineage_preserved": not breaks, "publication_authorized": False,
+                **({"citation_issues": citation_issues} if citation_issues else {}),
             }
         return {
             "model": model, "context": packet, "html": row["html"],

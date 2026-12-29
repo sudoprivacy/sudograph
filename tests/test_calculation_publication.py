@@ -16,6 +16,7 @@ from playwright.sync_api import expect, sync_playwright
 from compiler import (
     app,
     business,
+    calculation,
     calculation_archive,
     calculation_lineage,
     calculation_link,
@@ -26,6 +27,7 @@ from compiler.gateway import Denied, FileCapabilities
 from compiler.model_contract import Refused, compile_model
 from compiler.publication import Publication
 from compiler.review import ReviewGateway
+from compiler.spec import Spec, check
 from compiler.workspace import Workspace
 from tools.gitlab_stack import fixture_baseline
 
@@ -949,3 +951,98 @@ def test_unrelated_bindings_and_notes_do_not_establish_a_source(tmp_path):
     with pytest.raises(Refused) as override:
         gateway.execute("reader", "checked", "publication", require_source_for=[])
     assert override.value.code == "READ_CONTRACT"
+
+
+@pytest.mark.parametrize("case", ["removed", "misdirected", "unknown", "removed_after_commit"])
+def test_literal_needs_its_own_evidence_even_with_a_sourced_sibling(tmp_path, case):
+    store, doc = example(tmp_path)
+    spec = doc["calculations"]["plan"]["spec"]
+    if case == "removed_after_commit":
+        store.apply(edit(store, doc), actor="author")
+    if case in {"removed", "removed_after_commit"}:
+        spec["hooks"].clear()
+    elif case == "misdirected":
+        spec["hooks"]["question"]["affects"] = ["net"]
+    else:
+        spec["nodes"]["increment"]["because"] = "unknown"
+    head = store.head()
+    request = edit(store, doc, "invalid")
+    root = [{"job": "plan", "node": "net"}]
+    with pytest.raises(ValueError, match=r"increment.*(hook|affects)"):
+        store.preflight(
+            request=request, actor="author", view="business:public", require_source_for=root
+        )
+    with pytest.raises(ValueError, match=r"increment.*(hook|affects)"):
+        store.apply(request, actor="author")
+    assert store.head() == head
+
+
+def test_registered_raw_hook_and_conversion_are_valid_independent_reasons(tmp_path):
+    store, doc = example(tmp_path)
+    detail = doc["calculations"]["detail"]["spec"]
+    detail["nodes"]["rate"] = {"op": "1", "because": "private-ledger"}
+    detail["nodes"]["units"] = {"op": "100", "conversion": "units per whole"}
+    detail["nodes"]["total"]["op"] = "(select sum(amount) from Item) * rate / units"
+    request = edit(store, doc)
+    preview = store.preflight(request=request, actor="author", view="business:public")
+    store.apply(request, actor="author")
+    receipt = Publication(
+        "original", **store.head(), view="business:public",
+        calculation_nodes=preview["calculation_nodes"],
+    ).render(store)["receipt"]
+    nodes = {item["node"]: item for item in receipt["lineage"]["nodes"]}
+    assert not nodes["rate"]["provisional"] and not nodes["units"]["provisional"]
+    assert nodes["increment"]["provisional"]
+    assert nodes["increment"]["completeness"] == "partial"
+
+
+def test_generated_import_name_cannot_stand_in_for_local_evidence(tmp_path):
+    store, doc = example(tmp_path)
+    node = doc["calculations"]["plan"]["spec"]["nodes"]["increment"]
+    node["because"] = "dependency_" + business.digest("detail")[:16] + "_private-ledger"
+    with pytest.raises(ValueError, match=r"increment.*raw"):
+        store.apply(edit(store, doc), actor="author")
+
+
+def test_historical_invalid_citation_is_auditable_but_never_publishable(tmp_path, monkeypatch):
+    store, doc = example(tmp_path)
+    doc["calculations"]["plan"]["spec"]["hooks"].clear()
+    # Reproduce the earlier writer, which only checked references in op@basis.
+    with monkeypatch.context() as old:
+        old.setattr(calculation, "citation_problems", lambda spec: [])
+        store.apply(edit(store, doc), actor="author")
+        doc["views"]["public"]["label"] = "Updated"
+        store.apply(edit(store, doc, "second"), actor="author")
+    pin = store.head()
+    before = sha256(store.path.read_bytes()).digest()
+    report = store.audit_history(**pin)
+    assert report["revisions_checked"] == 3
+    assert report["citation_issues"] == [
+        {"revision_index": 2, "invalid": 1},
+        {"revision_index": 3, "invalid": 1},
+    ]
+    assert report["publication_authorized"] is False
+    assert not {"model", "html", "context", "registry"} & report.keys()
+    assert "increment" not in json.dumps(report) and "question" not in json.dumps(report)
+    with pytest.raises(Refused) as caught:
+        store.preflight(**pin, view="business:public")
+    assert caught.value.code == "PUBLICATION_INVALID"
+    assert caught.value.recovery["revision_index"] == 2
+    with pytest.raises(Refused) as caught:
+        Publication("original", **pin, view="business:public").render(store)
+    assert caught.value.code == "PUBLICATION_INVALID"
+    assert sha256(store.path.read_bytes()).digest() == before
+    with store._db(write=True) as db:
+        db.execute("UPDATE revisions SET html=' '||html WHERE id=?", (pin["revision"],))
+    with pytest.raises(Refused) as caught:
+        store.audit_history(**pin)
+    assert caught.value.code == "PUBLICATION_DRIFT"
+
+
+@pytest.mark.parametrize("bad", ["missing", None, [], " "])
+def test_standalone_literal_checks_its_citation_even_with_a_conversion(bad):
+    spec = Spec(
+        name="Measures", types={},
+        nodes={"scale": {"op": "100", "conversion": "units per whole", "because": bad}},
+    )
+    assert any("not a raw or a hook" in issue for issue in check(spec))
