@@ -1,4 +1,4 @@
-"""Private, revision-bound follow-ups for one checked business view."""
+"""Private, revision-bound follow-ups for independently scoped business views."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from . import calculation_lineage
 from .model_contract import Refused
 
 FORMAT = "sudograph-calculation-gaps/v1"
+BATCH_FORMAT = "sudograph-calculation-gaps-batch/v1"
+MAX_VIEWS = 32
 
 
 def capability():
@@ -16,6 +18,43 @@ def capability():
         "operation": "calculation_gaps",
         "required": ["revision", "context_digest", "view"],
         "scope": "Private authoring workspace. Select one business:<key> view.",
+        "batch": {
+            "format": BATCH_FORMAT,
+            "operation": "calculation_gaps_batch",
+            "context_read_id": "calculation_gaps_batch",
+            "required": ["revision", "context_digest", "views"],
+            "views": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_VIEWS,
+                "uniqueItems": True,
+                "items": {"type": "string", "pattern": "^business:.+"},
+            },
+            "scope": (
+                "Select explicit views from queries at one pin. The host must authorize the "
+                "actor, project and each view before reading and before releasing results. "
+                "One history check per call. Any failure rejects all."
+            ),
+            "result": (
+                "Keep the shared revision, context_digest and history with reports in request "
+                "order. Each report has its own view, summary and items. Counts can overlap."
+            ),
+        },
+        "readiness": {
+            "meaning": (
+                "dispatch_ready counts hooks with owner, category and material recorded. "
+                "Check recipients and wording before assigning. No dispatch or approval occurs."
+            ),
+            "blockers": {
+                "unassigned": "Record the responsible person or role in owner.",
+                "unclassified": "Choose the verified follow_up.kind.",
+                "missing_material": "Specify follow_up.required_material with the category.",
+            },
+            "action_uses": (
+                "Count matching next_action text within this view, ignoring case and whitespace "
+                "differences. Review repeated instructions. Repetition alone never blocks."
+            ),
+        },
         "identity": ["job", "hook"],
         "example": "contract.write.document_schema.examples[1]",
         "guide": "contract.calculation_gaps",
@@ -44,6 +83,65 @@ def queries(model, revision, context_digest):
         for key, view in sorted(overlay.get("views", {}).items())
         if any(overlay["definitions"][d].get("calculation_refs") for d in view["definitions"])
     ]
+
+
+def requested_views(views):
+    if not isinstance(views, list) or not 1 <= len(views) <= MAX_VIEWS:
+        raise Refused(
+            "READ_CONTRACT",
+            f"Supply a list of 1 to {MAX_VIEWS} views",
+            "Select explicit views from contract.calculation_gaps.queries",
+        )
+    names = tuple(views)
+    if any(
+        not isinstance(name, str)
+        or not name.startswith("business:")
+        or not name.removeprefix("business:").strip()
+        for name in names
+    ):
+        raise Refused("VIEW_UNKNOWN", "Expected business:<key>", "Use contract.calculation_gaps")
+    if len(set(names)) != len(names):
+        raise Refused("READ_CONTRACT", "Duplicate business view", "Include each view once")
+    return names
+
+
+def _summarize(items):
+    # Compare instructions without changing the original text or merging distinct hooks.
+    keys = [" ".join(item["next_action"].casefold().split()) for item in items]
+    uses = Counter(keys)
+    blockers = Counter()
+    ready = repeated_fallbacks = 0
+    for item, key in zip(items, keys, strict=True):
+        missing = []
+        if not item["owner"]:
+            missing.append("unassigned")
+        if item["kind"] == "unspecified":
+            missing.append("unclassified")
+        fallback = not item["required_material"]
+        if fallback:
+            missing.append("missing_material")
+        item["readiness"] = {
+            "ready": not missing,
+            "blockers": missing,
+            "action_source": "resolve_when" if fallback else "required_material",
+            "action_uses": uses[key],
+        }
+        blockers.update(missing)
+        ready += not missing
+        repeated_fallbacks += fallback and uses[key] > 1
+    return {
+        "open_hooks": len(items),
+        "dispatch_ready": ready,
+        "needs_details": len(items) - ready,
+        "unassigned": blockers["unassigned"],
+        "unclassified": blockers["unclassified"],
+        "missing_material": blockers["missing_material"],
+        "distinct_actions": len(uses),
+        "reused_actions": sum(n > 1 for n in uses.values()),
+        "items_with_reused_action": sum(n for n in uses.values() if n > 1),
+        "items_with_reused_fallback": repeated_fallbacks,
+        "by_kind": dict(sorted(Counter(item["kind"] for item in items).items())),
+    }
 
 
 def _closure(starts, links):
@@ -91,11 +189,22 @@ def _effect(key, native, direct, results, *, hook, visible):
 
 
 def checklist(model, view):
+    return checklists(model, [view])[0]
+
+
+def checklists(model, views):
     overlay = model.get("business")
-    if not overlay or not isinstance(view, str):
+    if not overlay:
         raise Refused("VIEW_UNKNOWN", "Expected a business view", "Use contract.calculation_gaps")
-    # Preserve aliases during traversal: a local question may target an import.
-    roots, edges = calculation_lineage.selection(overlay, view, keep_aliases=True)
+    # Preserve aliases during traversal. A local question may target an import.
+    return [
+        _report(model, view, roots, edges)
+        for view, roots, edges in calculation_lineage.selections(overlay, views, keep_aliases=True)
+    ]
+
+
+def _report(model, view, roots, edges):
+    overlay = model["business"]
     results = {key for keys in roots.values() for key in keys}
     jobs = overlay["document"].get("calculations", {})
     parents, children = defaultdict(set), defaultdict(set)
@@ -143,10 +252,6 @@ def checklist(model, view):
     return {
         "format": FORMAT,
         "view": view,
-        "summary": {
-            "open_hooks": len(items),
-            "unassigned": sum(not item["owner"] for item in items),
-            "by_kind": dict(sorted(Counter(item["kind"] for item in items).items())),
-        },
+        "summary": _summarize(items),
         "items": items,
     }

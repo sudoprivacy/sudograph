@@ -162,12 +162,26 @@ def preserve(previous, overlay):
 
 
 def selection(overlay, view, *, keep_aliases=False):
-    target = overlay["views"].get(view.removeprefix("business:"))
-    if not view.startswith("business:") or not target:
-        raise Refused("VIEW_UNKNOWN", "Unknown business view", "Select a compiled view", 409)
-    roots = _roots(overlay, target["definitions"])
+    _, roots, reachable = next(selections(overlay, [view], keep_aliases=keep_aliases))
+    return roots, reachable
+
+
+def selections(overlay, views, *, keep_aliases=False):
+    """Build edges once per request, with independent visibility for every view."""
+    targets = []
+    for view in views:
+        key = view.removeprefix("business:") if isinstance(view, str) else None
+        target = overlay["views"].get(key)
+        if not target or not view.startswith("business:"):
+            raise Refused("VIEW_UNKNOWN", "Unknown business view", "Select a compiled view", 409)
+        targets.append((view, _roots(overlay, target["definitions"])))
     jobs = overlay["document"].get("calculations", {})
     edges = graph(overlay)
+    for view, roots in targets:
+        yield view, roots, _view_edges(roots, jobs, edges, keep_aliases)
+
+
+def _view_edges(roots, jobs, edges, keep_aliases):
     root_ids = {ref for refs in roots.values() for ref in refs}
     reachable = {}
     pending = [ref for refs in roots.values() for ref in refs]
@@ -194,7 +208,7 @@ def selection(overlay, view, *, keep_aliases=False):
             reachable[key].add(item)
             if item[0] == "node":
                 pending.append(item[1:])
-    return roots, reachable
+    return reachable
 
 
 def inventory(overlay, view):

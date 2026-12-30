@@ -124,6 +124,45 @@ not clear a declared question. Follow-up categories come from the author.
 Missing classifications stay unspecified. Source pointers are structural
 references, not proof of completeness or approval.
 
+Check each item's `readiness` before requesting material. The same counts appear
+in the checklist's `summary` and the view's `preflight.gap_summary`.
+
+- `dispatch_ready` counts hooks with an owner, a declared category and a
+  material request. `needs_details` counts the remaining hooks once. Their
+  `blockers` can overlap (`unassigned`, `unclassified`, `missing_material`).
+- A missing `follow_up` keeps the original `resolve_when` as `next_action`.
+  That fallback cannot fill in a category or material. Ask the owner for both.
+- `distinct_actions` and `reused_actions` count distinct instructions and
+  those occurring more than once. `items_with_reused_action` counts all
+  affected hooks. `items_with_reused_fallback` counts the ones using the fallback.
+  `readiness.action_uses` compares case-folded text with whitespace collapsed
+  in this view only. The original wording and hook identities are preserved.
+
+Review repeated instructions and verify the actual recipient. The check accepts
+a role as an owner. It cannot tell whether a person has accepted the task
+or the material request is specific enough. It sends nothing.
+
+For several authorized views at the same pin, use `capabilities.calculation_gaps.batch`.
+Pass one to 32 distinct view names from the revision you intend to inspect.
+
+```json
+{"operation":"calculation_gaps_batch","revision":"<revision>","context_digest":"<digest>","views":["business:forecast","business:comparison"]}
+```
+
+`Workspace.calculation_gaps_batch` and private `context_read` with
+`id="calculation_gaps_batch"` accept the same three inputs. The response
+contains the shared pin and history audit plus `reports` in request order.
+Keep that header with each report. Each report has its own `view`, `summary`
+and `items`. A control visible in another report stays hidden here. When
+combining tasks across views, match the same (job, hook) at the same pin
+and retain per-view effects. Never add the view counts together.
+
+One read transaction verifies the entire chain once per batch. Any invalid
+view or failed check rejects the whole call. No verified state survives into
+the next request. The trusted host must authorize the actor, workspace and
+every requested view before the call and recheck before releasing results.
+Caller-provided grants are rejected.
+
 This private read verifies every revision and reports historical dependency
 breaks. It cannot authorize publication. A malformed current citation blocks
 the checklist. The public review and publication interfaces expose no such
