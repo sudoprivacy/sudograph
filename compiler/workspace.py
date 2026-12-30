@@ -704,13 +704,20 @@ class Workspace:
 
     def calculation_gaps(self, *, revision, context_digest, view):
         """Inspect the original, verified view without granting publication or edit rights."""
-        if not isinstance(view, str) or not view.startswith("business:"):
-            raise Refused(
-                "VIEW_UNKNOWN", "Expected business:<key>", "Use contract.calculation_gaps"
-            )
-        return self._pinned_replay(revision, context_digest, audit=True, gap_view=view)
+        batch = self.calculation_gaps_batch(
+            revision=revision, context_digest=context_digest, views=[view]
+        )
+        (report,) = batch.pop("reports")
+        return {**batch, **report}
 
-    def _pinned_replay(self, revision, context_digest, *, audit, gap_view=None):
+    def calculation_gaps_batch(self, *, revision, context_digest, views):
+        """Check one immutable history and keep each private checklist separately scoped."""
+        return self._pinned_replay(
+            revision, context_digest, audit=True,
+            gap_views=calculation_gaps.requested_views(views),
+        )
+
+    def _pinned_replay(self, revision, context_digest, *, audit, gap_views=None):
         if not all(isinstance(value, str) and value for value in (revision, context_digest)):
             raise Refused(
                 "PUBLICATION_PIN",
@@ -732,7 +739,7 @@ class Workspace:
                     "Use the original review pointer",
                     409,
                 )
-            if gap_view is not None:
+            if gap_views is not None:
                 if any(issue["revision_index"] == products["revisions_checked"]
                        for issue in products.get("citation_issues", [])):
                     raise Refused(
@@ -741,7 +748,10 @@ class Workspace:
                     )
                 # _replay compared this entire product inside the same read transaction.
                 model = json.loads(self._row(db, revision)["model"])
-                return {**products, **calculation_gaps.checklist(model, gap_view)}
+                return {
+                    **products, "format": calculation_gaps.BATCH_FORMAT,
+                    "reports": calculation_gaps.checklists(model, gap_views),
+                }
             return products
 
     def verify_export(self, path, *, revision, context_digest):
@@ -800,16 +810,19 @@ class Workspace:
             return row[product] if product in {"html", "content"} else json.loads(row[product])
 
     def context_read(self, request):
-        if isinstance(request, dict) and request.get("id") == "calculation_gaps":
-            if set(request) != {"revision", "context_digest", "id", "view"}:
+        if isinstance(request, dict) and request.get("id") in (
+            "calculation_gaps", "calculation_gaps_batch",
+        ):
+            batch = request["id"] == "calculation_gaps_batch"
+            scope = "views" if batch else "view"
+            if set(request) != {"revision", "context_digest", "id", scope}:
                 raise Refused(
-                    "READ_CONTRACT", "A checklist requires an exact revision, digest and view",
+                    "READ_CONTRACT", f"A checklist requires an exact revision, digest and {scope}",
                     "Use contract.calculation_gaps.queries",
                 )
-            return self.calculation_gaps(
-                revision=request["revision"], context_digest=request["context_digest"],
-                view=request["view"],
-            )
+            read = self.calculation_gaps_batch if batch else self.calculation_gaps
+            return read(revision=request["revision"], context_digest=request["context_digest"],
+                        **{scope: request[scope]})
         if (
             not isinstance(request, dict)
             or set(request)
@@ -1119,6 +1132,13 @@ def main():
                 result = store.calculation_gaps(
                     revision=request["revision"], context_digest=request["context_digest"],
                     view=request["view"],
+                )
+            elif operation == "calculation_gaps_batch" and set(request) == {
+                "operation", "revision", "context_digest", "views"
+            }:
+                result = store.calculation_gaps_batch(
+                    revision=request["revision"], context_digest=request["context_digest"],
+                    views=request["views"],
                 )
             elif operation == "audit_history" and set(request) == {
                 "operation", "revision", "context_digest"
