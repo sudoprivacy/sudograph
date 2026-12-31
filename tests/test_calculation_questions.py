@@ -90,7 +90,10 @@ def test_fresh_agent_follows_returned_actions_and_prepares_a_visible_question(tm
     assert finding["subject"] in form["description"] and finding["checked"] in form["description"]
     (field,) = form["questions"]
     assert field["required"] and field["kind"] == "text"
-    assert "是否已经存在" in field["prompt"] and finding["clarify"] in field["prompt"]
+    assert field["prompt"] == finding["clarify"]
+    fallback = {k: v for k, v in finding.items() if k != "clarify"}
+    default = _call(store, {**request, "findings": [fallback]})["result"]
+    assert "是否已经存在" in default["questions"][0]["form"]["questions"][0]["prompt"]
     assert "private-message" not in json.dumps(form)
     for extra in ({"recipient": "someone"}, {"sent": True}, {"approve": True}, {"ask_user": True}):
         assert not _call(store, {**request, **extra})["ok"]
@@ -129,8 +132,48 @@ def test_suggestions_preserve_evidence_and_show_the_diff(tmp_path, observation, 
         "required_material": {"from": None, "to": finding["required_material"]},
     }
     assert hint in proposal["form"]["questions"][0]["prompt"]
+    focused = {**finding, "clarify": "Which team should verify this entry?"}
+    revised = store.prepare_calculation_questions(**_request(store, findings=[focused]))
+    (question,) = revised["questions"]
+    assert question["form"]["questions"][0]["prompt"] == focused["clarify"]
+    assert question["changes"] == proposal["changes"]
     assert proposal["resolve_when"] == "Check the estimate"
     assert proposal["delivery"] == "not_sent" and not proposal["resolved"]
+
+
+@pytest.mark.parametrize(
+    ("language", "specific", "location", "privacy", "review"),
+    [
+        ("zh", "对应哪条明细？", "哪个版本、哪一行、哪个字段", "无需重发文件", "仍需复核"),
+        ("en", "Which line item matches?", "version, row and field", "do not resend", "review"),
+    ],
+)
+def test_located_question_keeps_reminders_separate_from_prompt(
+    tmp_path, *, language, specific, location, privacy, review
+):
+    store, _ = _workspace(tmp_path)
+    finding = _finding(
+        observation="located",
+        checked="The source field is already known. Only the matching line is unclear.",
+        input_refs=[{"kind": "document", "ref": "table-v2#row-8"}],
+    )
+
+    def prepare(**extra):
+        request = _request(store, language=language, findings=[{**finding, **extra}])
+        (draft,) = store.prepare_calculation_questions(**request)["questions"]
+        assert draft["delivery"] == "not_sent" and not draft["resolved"]
+        form = draft["form"]
+        (field,) = form["questions"]
+        return form["description"], field
+
+    original, default = prepare()
+    description, focused = prepare(clarify=specific)
+    assert focused["prompt"] == specific
+    assert location in default["prompt"]
+    assert location not in description
+    assert original == description
+    assert privacy in description.lower() and review in description.lower()
+    assert focused["id"] != default["id"]
 
 
 def test_one_replay_distinct_hooks_and_no_cross_target_citations(tmp_path, monkeypatch):
@@ -185,6 +228,7 @@ def test_invalid_finding_does_not_start_replay(tmp_path, monkeypatch):
         [_finding(observation="resolved")],
         [_finding(required_material="Ask for another copy")],
         [_finding(checked=" ")],
+        [_finding(clarify="  ")],
         [_finding(recipient="third-party")],
         [_finding(business_verified=True)],
         [_finding(delivery="answered")],

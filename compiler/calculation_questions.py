@@ -23,9 +23,8 @@ QUESTIONS = {
     ),
     "located": (
         "evidence_unbound",
-        "Which version, row and field should we link to this result? "
-        "A reference is enough. Please do not resend the file.",
-        "应把哪个版本、哪一行、哪个字段关联到这个结果？只需提供位置，无需重发文件。",
+        "Which version, row and field should we link to this result?",
+        "应把哪个版本、哪一行、哪个字段关联到这个结果？",
     ),
     "not_obtained": (
         "missing_document",
@@ -71,7 +70,13 @@ def capability():
                 },
                 "observation": {"enum": list(QUESTIONS)},
                 "input_refs": references,
-                "clarify": {**text, "description": "A specific unresolved detail to ask about."},
+                "clarify": {
+                    **text,
+                    "description": (
+                        "The exact question to show the user. Ask only what remains unclear. "
+                        "Omit to use the default question for the observation."
+                    ),
+                },
                 "owner": {**text, "description": "Suggested responsible role, never an address."},
                 "required_material": {**text, "description": "Propose only for a known category."},
             },
@@ -183,9 +188,7 @@ def _draft(item, finding, scope, language):
     }
     target = {**scope, "job": item["job"], "hook": item["hook"]}
     zh = language == "zh"
-    question = chinese if zh else english
-    if "clarify" in finding:
-        question = finding["clarify"] + "\n" + question
+    question = finding.get("clarify", chinese if zh else english)
     description = [
         ("需要你核实的事项：" if zh else "Please help verify ") + finding["subject"],
         ("已查情况：" if zh else "Checks so far: ") + finding["checked"],
@@ -197,9 +200,12 @@ def _draft(item, finding, scope, language):
     if "owner" in proposed:
         description.append(("建议承接人：" if zh else "Proposed owner: ") + proposed["owner"])
     description.append(
-        "如不确定，请说明。回复不会自动派件或关闭事项。"
+        "请只提供必要信息，无需重发文件，请勿提供密码。如不确定，请说明。"
+        "回复仍需复核，不会自动派件或关闭事项。"
         if zh
-        else "Say if you are unsure. A reply does not dispatch or close this item."
+        else "Share only necessary details. Do not resend files or include passwords. "
+        "Say if you are unsure. Your reply still requires review. "
+        "It does not dispatch or close this item."
     )
     description = "\n".join(description)
     # The host binds this field to the original conversation. It is not a grant.
