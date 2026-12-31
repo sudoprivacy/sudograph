@@ -168,6 +168,27 @@ breaks. It cannot authorize publication. A malformed current citation blocks
 the checklist. The public review and publication interfaces expose no such
 operation. Reauthorize the project and actor on every host call.
 
+### Ask only about unresolved evidence
+
+Start with the returned `follow_up` worklist. Run permitted `reads` first.
+Use `capabilities.calculation_gaps.follow_up` for the input schema and
+add findings to the worklist's `prepare` request. One example finding is
+
+```json
+{"job":"plan","hook":"confirm","subject":"Forecast increment","checked":"The source contains only the recorded count.","observation":"unknown","input_refs":[]}
+```
+
+The response contains private drafts. A trusted host can use
+`compiler.calculation_questions.ask` with `authorize(**target)` and
+`ask_user(target, form)`. The former checks live access and returns None
+or raises. The latter presents the form in the original conversation,
+deduplicates sends and returns a list containing the matching `id` and
+`value`. The host must enforce current access at delivery and validate
+external references. It owns conversation identity and receipts.
+Show the description and question together. If delivery is uncertain,
+check the conversation before retrying. Keep the item open after a reply
+and check the evidence before proposing a model change.
+
 ## Sudowork implementation boundary
 
 The matching Sudowork branch introduces a project authority registry, separates
