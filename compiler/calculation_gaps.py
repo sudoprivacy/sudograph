@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from . import calculation_lineage
+from . import calculation_lineage, calculation_questions
 from .model_contract import Refused
 
 FORMAT = "sudograph-calculation-gaps/v1"
@@ -56,6 +56,7 @@ def capability():
             ),
         },
         "identity": ["job", "hook"],
+        "follow_up": calculation_questions.capability(),
         "example": "contract.write.document_schema.examples[1]",
         "guide": "contract.calculation_gaps",
         "context_read": {

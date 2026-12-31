@@ -29,6 +29,7 @@ from . import (
     calculation_gaps,
     calculation_guide,
     calculation_lineage,
+    calculation_questions,
     html_export,
 )
 from . import change as change_mod
@@ -717,6 +718,16 @@ class Workspace:
             gap_views=calculation_gaps.requested_views(views),
         )
 
+    def prepare_calculation_questions(
+        self, *, revision, context_digest, view, findings, language="en"
+    ):
+        """Prepare private questions only. Caller input cannot send or confirm a message."""
+        findings = copy.deepcopy(findings)
+        calculation_questions.validate(findings, language)
+        pin = {"revision": revision, "context_digest": context_digest}
+        report = self.calculation_gaps(**pin, view=view)
+        return calculation_questions.prepare(report, findings, language, self.head() == pin)
+
     def _pinned_replay(self, revision, context_digest, *, audit, gap_views=None):
         if not all(isinstance(value, str) and value for value in (revision, context_digest)):
             raise Refused(
@@ -748,10 +759,13 @@ class Workspace:
                     )
                 # _replay compared this entire product inside the same read transaction.
                 model = json.loads(self._row(db, revision)["model"])
-                return {
-                    **products, "format": calculation_gaps.BATCH_FORMAT,
-                    "reports": calculation_gaps.checklists(model, gap_views),
-                }
+                reports = calculation_gaps.checklists(model, gap_views)
+                pin = {"revision": revision, "context_digest": context_digest}
+                for report in reports:
+                    report["follow_up"] = calculation_questions.worklist(
+                        report, pin, settings["language"]
+                    )
+                return {**products, "format": calculation_gaps.BATCH_FORMAT, "reports": reports}
             return products
 
     def verify_export(self, path, *, revision, context_digest):
@@ -1139,6 +1153,12 @@ def main():
                 result = store.calculation_gaps_batch(
                     revision=request["revision"], context_digest=request["context_digest"],
                     views=request["views"],
+                )
+            elif operation == calculation_questions.OPERATION and set(request) - {"language"} == {
+                "operation", "revision", "context_digest", "view", "findings"
+            }:
+                result = store.prepare_calculation_questions(
+                    **{key: value for key, value in request.items() if key != "operation"}
                 )
             elif operation == "audit_history" and set(request) == {
                 "operation", "revision", "context_digest"
